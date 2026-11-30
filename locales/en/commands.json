@@ -127,28 +127,12 @@
         "footer": "Suggestion sent by {{user}} | {{id}}",
         "timeout": "Suggestion timed out."
     },
-    "report": {
-        "name": "report",
-        "description": "Report a user or a bot issue/bug",
-        "option_type_name": "type",
-        "option_type_description": "What are you reporting? choose an option",
-        "option_description_name": "description",
-        "option_description_description": "Informations about your report",
-        "option_proof_name": "proof",
-        "option_proof_description": "Proof about your report",
-        "title": "{{type}} Report",
-        "info": "**Informations: **{{text}}",
-        "footer": "Report sent by {{user}} | {{id}}",
-        "description_text": "**Description: **{{text}}",
-        "warning": "WARNING: If we consider your report meaningless or inappropriate we can block you from using the Waterfall Bot.\n-# If you are sure about your report, please press the \"Confirm\" button below otherwise press the \"Cancel\" Button.",
-        "cancel": "Cancel",
-        "confirm": "Confirm",
-        "system_title": "Waterfall Report System",
-        "cancelled": "Request Cancelled",
-        "sending": "Sending Request...",
-        "registered": "Request Registered",
-        "timeout": "Report timed out.",
-        "error_generic": "We are sorry, an error occurred. Please report this to the developers"
+    "bugreport": {
+        "name": "bugreport",
+        "description": "Report a bug or issue on GitHub",
+        "title": "Report a Bug",
+        "description_text": "Found a bug or issue with Waterfall? Please open an issue on our GitHub repository so the developers can investigate and track it.",
+        "btn_github_issues": "Open GitHub Issues"
     },
     "automod": {
         "name": "automod",
@@ -1354,7 +1338,7 @@
         "invalid_duration": "Invalid duration format. Examples: `10m`, `1h`, `1d` (max 30d).",
         "error_permission": "You need the **Manage Channels** permission to use this command.",
         "error_bot_permission": "I need the **Manage Channels** permission to lock channels.",
-        "error_hidden": "This channel is hidden from everyone, there's no need to lock it.",
+        "error_hidden": "This channel is hidden from @everyone — there's no need to lock it.",
         "error_generic": "Failed to lock channel: {{error}}"
     },
     "unlock": {
@@ -1452,6 +1436,35 @@
         "action_delete_success": "Reported message deleted.",
         "action_timeout_success": "Timed out {{user}} for 1 hour.",
         "error_no_perm_mod": "You need the **Moderate Members** permission to do this.",
-        "error_no_perm_delete": "You need the **Manage Messages** permission to do this."
+        "error_no_perm_delete": "You need the **Manage Messages** permission to do this.",
+        "error_timed_out": "You cannot report messages while you are timed out.",
+        "error_blacklisted_until": "You are blacklisted from reporting messages until <t:{{time}}:F>.",
+        "error_blacklisted_perm": "You are permanently blacklisted from reporting messages.",
+        "btn_blacklist_reporter": "Blacklist Reporter",
+        "error_blacklist_self": "You cannot blacklist yourself.",
+        "error_blacklist_hierarchy": "You cannot blacklist a member with an equal or higher role than yours.",
+        "blacklist_select_placeholder": "Select blacklist duration...",
+        "blacklist_select_prompt": "Choose how long to blacklist {{user}} from reporting messages:",
+        "blacklist_duration_1d": "1 Day",
+        "blacklist_duration_7d": "7 Days",
+        "blacklist_duration_30d": "30 Days",
+        "blacklist_duration_forever": "Forever",
+        "blacklist_success": "{{user}} has been blacklisted from reporting messages (**{{duration}}**).",
+        "action_blacklisted": "Reporter blacklisted ({{duration}}) by {{mod}}"
+    },
+    "reportBlacklist": {
+        "name": "report-blacklist",
+        "description": "Manage users blacklisted from reporting messages to mods",
+        "add_name": "add",
+        "add_description": "Blacklist a user from reporting messages",
+        "remove_name": "remove",
+        "remove_description": "Remove a user from the report blacklist",
+        "list_name": "list",
+        "list_description": "List users currently blacklisted from reporting messages",
+        "add_success": "{{user}} has been blacklisted from reporting messages (**{{duration}}**).",
+        "remove_success": "{{user}} has been removed from the report blacklist.",
+        "remove_not_found": "{{user}} is not currently on the report blacklist.",
+        "list_title": "Report Blacklist",
+        "list_empty": "No users are currently blacklisted from reporting messages."
     }
 }
