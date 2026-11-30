@@ -1,11 +1,39 @@
 require("dotenv").config();
-const { SlashCommandBuilder, MessageFlags, ContainerBuilder, SectionBuilder, TextDisplayBuilder, ThumbnailBuilder, SeparatorBuilder, SeparatorSpacingSize, ButtonBuilder, ButtonStyle, ActionRowBuilder, PermissionsBitField } = require('discord.js');
+const { SlashCommandBuilder, MessageFlags, ContainerBuilder, SectionBuilder, TextDisplayBuilder, ThumbnailBuilder, SeparatorBuilder, SeparatorSpacingSize, ButtonBuilder, ButtonStyle, ActionRowBuilder, PermissionsBitField, MediaGalleryBuilder, MediaGalleryItemBuilder } = require('discord.js');
 const axios = require('axios');
 const gemini_key = process.env.GEMINI_API_KEY;
 const { filterQuery } = require('./search.js');
 const User = require('../../schemas/users.js');
 const e = require("../../data/emoji.js");
 const commandMeta = require("../../util/i18n.js").getCommandMetadata();
+
+const MODEL_CACHE_TTL_MS = 2 * 60 * 60 * 1000;
+const lastWorkingModel = {
+    text: { name: null, updatedAt: 0 },
+    image: { name: null, updatedAt: 0 }
+};
+
+function getPrioritizedModels(baseList, type) {
+    const entry = lastWorkingModel[type];
+    if (entry?.name && (Date.now() - entry.updatedAt) < MODEL_CACHE_TTL_MS && baseList.includes(entry.name)) {
+        return [entry.name, ...baseList.filter(m => m !== entry.name)];
+    }
+    if (entry?.name && (Date.now() - entry.updatedAt) >= MODEL_CACHE_TTL_MS) {
+        entry.name = null;
+        entry.updatedAt = 0;
+    }
+    return baseList;
+}
+
+function recordWorkingModel(type, model) {
+    lastWorkingModel[type] = { name: model, updatedAt: Date.now() };
+}
+
+function clearWorkingModel(type, model) {
+    if (lastWorkingModel[type]?.name === model) {
+        lastWorkingModel[type] = { name: null, updatedAt: 0 };
+    }
+}
 //
 module.exports = {
     data: new SlashCommandBuilder()
@@ -19,7 +47,15 @@ module.exports = {
                 .setDescription('Your question or prompt for Gemini AI')
                 .setDescriptionLocalizations(commandMeta.gemini.option_prompt_description || {})
                 .setRequired(true)
-                .setMaxLength(500)
+                .setMaxLength(1000)
+        )
+        .addAttachmentOption(opt =>
+            opt.setName('image')
+                .setDescription('Optional image for Gemini to analyze')
+        )
+        .addBooleanOption(opt =>
+            opt.setName('ephemeral')
+                .setDescription('Only show the response to you')
         ),
     integration_types: [0, 1],
     contexts: [0, 1, 2],
@@ -29,6 +65,8 @@ module.exports = {
     explicit: false,
     async execute(bot, interaction, funcs, settings, logger, t) {
         const prompt = interaction.options.getString('prompt');
+        const imageAttachment = interaction.options.getAttachment('image');
+        const isEphemeral = interaction.options.getBoolean('ephemeral') || false;
         const username = interaction.user.username;
         const today = new Date().toISOString().slice(0, 10);
         let userData = await User.findOne({ userID: interaction.user.id });
@@ -133,7 +171,10 @@ ALWAYS INCLUDE AN IMAGE LINK RELATED TO YOUR RESPONSE IN THE FIRST LINE IF YOU H
                         new TextDisplayBuilder().setContent(`# ${e.icon_gemini1} ${t('commands:gemini.gemini_thinking')}\n-# ${e.loading} ${t('common:loading')},\n${t('commands:gemini.thinking_detail')}`)
                     )
             );
-        await interaction.reply({ components: [loadingContainer], flags: MessageFlags.IsComponentsV2 });
+        await interaction.reply({
+            components: [loadingContainer],
+            flags: isEphemeral ? (MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral) : MessageFlags.IsComponentsV2
+        });
 
         async function isValidImageUrl(url) {
             if (!url || typeof url !== 'string') return false;
@@ -161,16 +202,40 @@ ALWAYS INCLUDE AN IMAGE LINK RELATED TO YOUR RESPONSE IN THE FIRST LINE IF YOU H
             lowerPrompt.startsWith("create me an image");
         let wantsImage = requestedImage;
 
+        let attachedImagePart = null;
+        let attachedImageBuffer = null;
+        let attachedImageFilename = 'user-image.png';
+        if (imageAttachment?.url && imageAttachment.contentType?.startsWith('image/') && imageAttachment.size <= 10 * 1024 * 1024) {
+            try {
+                const imgRes = await axios.get(imageAttachment.url, { responseType: 'arraybuffer', timeout: 8000 });
+                const mimeType = imageAttachment.contentType.split(';')[0];
+                const ext = mimeType.split('/')[1]?.replace(/[^a-z0-9]/gi, '') || 'png';
+                attachedImageFilename = `user-image.${ext}`;
+                attachedImageBuffer = Buffer.from(imgRes.data);
+                attachedImagePart = {
+                    inlineData: {
+                        mimeType,
+                        data: attachedImageBuffer.toString('base64')
+                    }
+                };
+            } catch {
+                attachedImagePart = null;
+                attachedImageBuffer = null;
+            }
+        }
+
         async function generateUsingGemini(model, fullPrompt, safetySettings) {
             const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${gemini_key}`;
+            const parts = [{ text: fullPrompt }];
+            if (attachedImagePart) parts.push(attachedImagePart);
             try {
                 const response = await axios.post(url, {
-                    contents: [{ parts: [{ text: fullPrompt }] }],
+                    contents: [{ parts }],
                     generationConfig: {
                         responseModalities: wantsImage ? ["TEXT", "IMAGE"] : ["TEXT"]
                     },
                     safetySettings
-                }, { headers: { "Content-Type": "application/json" } });
+                }, { headers: { "Content-Type": "application/json" }, timeout: 25000 });
 
                 return response.data;
             } catch (err) {
@@ -194,33 +259,43 @@ ALWAYS INCLUDE AN IMAGE LINK RELATED TO YOUR RESPONSE IN THE FIRST LINE IF YOU H
             let modelsPriority = [];
             if (wantsImage) {
                 modelsPriority = [
-                    "gemini-2.5-flash-image",
                     "gemini-3.1-flash-image",
-                    "gemini-2.5-flash",
+                    "gemini-3.1-flash-lite-image",
+                    "gemini-2.5-flash-image",
+                    "gemini-3.8-flash",
                     "gemini-3.6-flash",
-                    "gemini-2.5-flash-lite",
-                    "gemini-3.5-flash"
+                    "gemini-3.5-flash",
+                    "gemini-3.1-flash-lite",
+                    "gemini-2.5-flash"
                 ];
             } else {
                 modelsPriority = [
-                    "gemini-2.5-flash",
-                    "gemini-2.5-flash-lite",
+                    "gemini-3.8-flash",
                     "gemini-3.6-flash",
                     "gemini-3.5-flash",
                     "gemini-3.5-flash-lite",
+                    "gemini-3.1-flash-lite",
+                    "gemini-3-flash-preview",
                     "gemini-flash-latest",
                     "gemini-flash-lite-latest",
-                    "gemini-2.0-flash",
-                    "gemini-2.0-flash-lite"
+                    "gemini-2.5-flash",
+                    "gemini-2.5-flash-lite"
                 ];
             }
 
+            const modelType = wantsImage ? 'image' : 'text';
+            modelsPriority = getPrioritizedModels(modelsPriority, modelType);
+
             let response = null;
+            let usedModel = null;
             for (const model of modelsPriority) {
                 try {
                     response = await generateUsingGemini(model, fullPrompt, safetySettings);
+                    usedModel = model;
+                    recordWorkingModel(modelType, model);
                     break;
                 } catch (err) {
+                    clearWorkingModel(modelType, model);
                     if (err.type === "RATE_LIMIT") {
                         logger.warn(`Quota hit for ${model}, falling back...`);
                         continue;
@@ -342,7 +417,7 @@ ALWAYS INCLUDE AN IMAGE LINK RELATED TO YOUR RESPONSE IN THE FIRST LINE IF YOU H
                 return lines.join('\n');
             }
             const defaultThumb = 'https://cdn.discordapp.com/attachments/1005773484028350506/1525954900780126350/xbrw1w6.gif';
-            const defaultColor = '#5244ebff';
+            const defaultColor = '#5865F2';
             text = cleanGeminiOutput(text, defaultThumb, defaultColor);
 
             let [thumbLine, colorLine, ...restLines] = text.split('\n');
@@ -412,27 +487,34 @@ ALWAYS INCLUDE AN IMAGE LINK RELATED TO YOUR RESPONSE IN THE FIRST LINE IF YOU H
                     new TextDisplayBuilder().setContent(answer)
                 );
             let files = [];
+            const galleryItems = [];
+            if (attachedImagePart && attachedImageBuffer) {
+                files.push({ attachment: attachedImageBuffer, name: attachedImageFilename });
+                galleryItems.push(new MediaGalleryItemBuilder().setURL(`attachment://${attachedImageFilename}`));
+            }
             if (imageData) {
                 const buffer = Buffer.from(imageData, 'base64');
                 files.push({ attachment: buffer, name: 'gemini-image.png' });
-                const { MediaGalleryBuilder, MediaGalleryItemBuilder } = require('discord.js');
-                const mediaGallery = new MediaGalleryBuilder().addItems(
-                    new MediaGalleryItemBuilder().setURL('attachment://gemini-image.png')
-                );
-                resultContainer.addMediaGalleryComponents(mediaGallery);
+                galleryItems.push(new MediaGalleryItemBuilder().setURL('attachment://gemini-image.png'));
             }
+            if (galleryItems.length > 0) {
+                resultContainer.addMediaGalleryComponents(new MediaGalleryBuilder().addItems(...galleryItems));
+            }
+            const showModelInFooter = (settings.devs || []).includes(interaction.user.id) || process.env.CANARY === 'true';
+            const modelTag = (showModelInFooter && usedModel) ? ` (${usedModel})` : '';
+            const replyFlags = isEphemeral ? (MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral) : MessageFlags.IsComponentsV2;
             resultContainer
                 .addSeparatorComponents(
                     new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small).setDivider(true)
                 )
                 .addTextDisplayComponents(
-                    new TextDisplayBuilder().setContent(`-# Waterfall - ${t('commands:gemini.disclaimer')}`)
+                    new TextDisplayBuilder().setContent(`-# Waterfall${modelTag} - ${t('commands:gemini.disclaimer')}`)
                 );
             if (buttons.length > 0) {
                 const actionRow = new ActionRowBuilder().addComponents(...buttons);
                 resultContainer.addActionRowComponents(actionRow);
             }
-            await interaction.editReply({ components: [resultContainer], files, flags: MessageFlags.IsComponentsV2 });
+            await interaction.editReply({ components: [resultContainer], files, flags: replyFlags });
             if (imageData) {
                 await User.updateOne(
                     { userID: interaction.user.id },

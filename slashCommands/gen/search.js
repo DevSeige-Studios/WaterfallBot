@@ -2743,8 +2743,8 @@ module.exports = {
         .addSubcommand(sub => sub.setName('yahoo').setNameLocalizations(commandMeta.search.yahoo_name).setDescription('Search Yahoo').setDescriptionLocalizations(commandMeta.search.yahoo_description).addStringOption(opt => opt.setName('query').setNameLocalizations(commandMeta.search.option_query_name || {}).setDescription('Query').setDescriptionLocalizations(commandMeta.search.option_query_description || {}).setRequired(true).setAutocomplete(true)))
         //.addSubcommand(sub => sub.setName('yandex').setNameLocalizations(commandMeta.search.yandex_name).setDescription('Search Yandex').setDescriptionLocalizations(commandMeta.search.yandex_description).addStringOption(opt => opt.setName('query').setNameLocalizations(commandMeta.search.option_query_name || {}).setDescription('Query').setDescriptionLocalizations(commandMeta.search.option_query_description || {}).setRequired(true)))
         .addSubcommand(sub => sub.setName('wikipedia').setNameLocalizations(commandMeta.search.wikipedia_name || {}).setDescription('Search Wikipedia').setDescriptionLocalizations(commandMeta.search.wikipedia_description || {}).addStringOption(opt => opt.setName('query').setNameLocalizations(commandMeta.search.option_query_name || {}).setDescription('Query').setDescriptionLocalizations(commandMeta.search.option_query_description || {}).setRequired(true).setAutocomplete(true)))
-        .addSubcommand(sub => sub.setName('stackoverflow').setNameLocalizations(commandMeta.search.stackoverflow_name || {}).setDescription('Search StackOverflow').setDescriptionLocalizations(commandMeta.search.stackoverflow_description || {}).addStringOption(opt => opt.setName('query').setNameLocalizations(commandMeta.search.option_query_name || {}).setDescription('Query').setDescriptionLocalizations(commandMeta.search.option_query_description || {}).setRequired(true)))
-        .addSubcommand(sub => sub.setName('news').setDescription('Search DuckDuckGo News').addStringOption(opt => opt.setName('query').setDescription('News search query').setRequired(true)))
+        .addSubcommand(sub => sub.setName('stackoverflow').setNameLocalizations(commandMeta.search.stackoverflow_name || {}).setDescription('Search StackOverflow').setDescriptionLocalizations(commandMeta.search.stackoverflow_description || {}).addStringOption(opt => opt.setName('query').setNameLocalizations(commandMeta.search.option_query_name || {}).setDescription('Query').setDescriptionLocalizations(commandMeta.search.option_query_description || {}).setRequired(true).setAutocomplete(true)))
+        .addSubcommand(sub => sub.setName('news').setDescription('Search DuckDuckGo News').addStringOption(opt => opt.setName('query').setDescription('News search query').setRequired(true).setAutocomplete(true)))
         .addSubcommand(sub => sub.setName('queries').setNameLocalizations(commandMeta.search.queries_name).setDescription('Get links to all search engines').setDescriptionLocalizations(commandMeta.search.queries_description).addStringOption(opt => opt.setName('query').setNameLocalizations(commandMeta.search.option_query_name || {}).setDescription('Query').setDescriptionLocalizations(commandMeta.search.option_query_description || {}).setRequired(true))),
     integration_types: [0, 1],
     contexts: [0, 1, 2],
@@ -2815,14 +2815,20 @@ module.exports = {
                     const sub = interaction.options.getSubcommand();
                     let suggestions = [];
 
-                    if (['duckduckgo', 'google', 'bing', 'yahoo'].includes(sub)) {
+                    if (['duckduckgo', 'google', 'bing', 'yahoo', 'stackoverflow', 'news'].includes(sub)) {
                         suggestions = await getDdgAutocomplete(query, interaction.user.id);
                     } else if (sub === 'wikipedia') {
                         suggestions = await getWikipediaAutocomplete(query, interaction.user.id);
                     }
 
                     logger.debug(`[Autocomplete] Got ${suggestions.length} suggestions for ${sub}`);
-                    const choices = suggestions.slice(0, 25).map(s => ({ name: s, value: s }));
+                    const choices = suggestions
+                        .filter(Boolean)
+                        .slice(0, 25)
+                        .map(s => {
+                            const safe = String(s).slice(0, 100);
+                            return { name: safe, value: safe };
+                        });
                     return await interaction.respond(choices);
                 } catch (err) {
                     logger.error('[Autocomplete] Error in getting suggestions:', err);

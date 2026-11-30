@@ -107,6 +107,8 @@ const EVENT_TO_LOG_GROUP = {
     'channelCreate': 'channels',
     'channelUpdate': 'channels',
     'channelDelete': 'channels',
+    'channelLock': 'moderation',
+    'channelUnlock': 'moderation',
     'emojiCreate': 'expressions',
     'emojiUpdate': 'expressions',
     'emojiDelete': 'expressions',
@@ -156,6 +158,8 @@ const EVENT_PRIORITY = {
     'channelCreate': PRIORITY.MEDIUM,
     'channelUpdate': PRIORITY.MEDIUM,
     'channelDelete': PRIORITY.MEDIUM,
+    'channelLock': PRIORITY.HIGH,
+    'channelUnlock': PRIORITY.HIGH,
     'roleCreate': PRIORITY.MEDIUM,
     'roleUpdate': PRIORITY.MEDIUM,
     'roleDelete': PRIORITY.MEDIUM,
@@ -1221,6 +1225,12 @@ async function logEvent(bot, guildId, eventType, data, providedDedupKey) {
                 break;
             case 'channelDelete':
                 result = { embed: buildChannelDeleteEmbed(data, t) };
+                break;
+            case 'channelLock':
+                result = { embed: buildChannelLockEmbed(data, bot, t) };
+                break;
+            case 'channelUnlock':
+                result = { embed: buildChannelUnlockEmbed(data, bot, t) };
                 break;
             case 'emojiCreate':
                 result = { embed: buildEmojiCreateEmbed(data, t) };
@@ -2577,6 +2587,62 @@ function buildStickerCreateEmbed(data, t) {
 
     if (moderator) {
         embed.addFields({ name: t('modlog:created_by'), value: formatUser(moderator), inline: true });
+    }
+
+    return embed;
+}
+
+function buildChannelLockEmbed(data, bot, t) {
+    const { channel, moderator, reason, durationText, all, lockedCount, guildId } = data;
+
+    const embed = new EmbedBuilder()
+        .setColor(0xEF4444)
+        .setTitle(`${WE.locked} ${all ? (t('commands:lock.success_all_title') || 'Server Lockdown Activated') : (t('commands:lock.success_title') || 'Channel Locked')}`)
+        .setFooter({ text: "Waterfall", iconURL: bot.user.displayAvatarURL() })
+        .setTimestamp();
+
+    if (all) {
+        embed.addFields({ name: t('commands:lock.channels_locked') || 'Channels Locked', value: `${lockedCount}`, inline: true });
+    } else if (channel) {
+        embed.addFields({ name: t('modlog:channel') || 'Channel', value: formatChannel(channel, guildId), inline: true });
+    }
+
+    if (moderator) {
+        embed.addFields({ name: t('modlog:moderator') || 'Moderator', value: formatUser(moderator), inline: true });
+    }
+
+    if (durationText) {
+        embed.addFields({ name: t('commands:lock.duration') || 'Auto-Unlock', value: durationText, inline: true });
+    }
+
+    if (reason) {
+        embed.addFields({ name: t('modlog:reason') || 'Reason', value: reason });
+    }
+
+    return embed;
+}
+
+function buildChannelUnlockEmbed(data, bot, t) {
+    const { channel, moderator, reason, all, unlockedCount, guildId } = data;
+
+    const embed = new EmbedBuilder()
+        .setColor(0x10B981)
+        .setTitle(`${WE.channel} ${all ? (t('commands:unlock.success_all_title') || 'Lockdown Lifted') : (t('commands:unlock.success_title') || 'Channel Unlocked')}`)
+        .setFooter({ text: "Waterfall", iconURL: bot.user.displayAvatarURL() })
+        .setTimestamp();
+
+    if (all) {
+        embed.addFields({ name: t('commands:unlock.channels_unlocked') || 'Channels Unlocked', value: `${unlockedCount}`, inline: true });
+    } else if (channel) {
+        embed.addFields({ name: t('modlog:channel') || 'Channel', value: formatChannel(channel, guildId), inline: true });
+    }
+
+    if (moderator) {
+        embed.addFields({ name: t('modlog:moderator') || 'Moderator', value: formatUser(moderator), inline: true });
+    }
+
+    if (reason) {
+        embed.addFields({ name: t('modlog:reason') || 'Reason', value: reason });
     }
 
     return embed;

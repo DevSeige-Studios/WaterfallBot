@@ -118,6 +118,11 @@ async function handleButtonInteraction(bot, interaction, users, settings, logger
         await warn.handleRemoveWarn(bot, interaction, t, logger, interaction.customId.split('_')[2], interaction.customId.split('_')[3]);
         return;
     }
+    if (interaction.customId.startsWith('report_action_')) {
+        const reportMessage = require('../contextCommands/reportMessage.js');
+        await reportMessage.handleButton(bot, interaction, t, logger);
+        return;
+    }
     if (interaction.customId.startsWith('c4_')) {
         const connect4 = require('../slashCommands/games/connect4.js');
         await connect4.handleButton(bot, interaction, t, logger);
@@ -361,6 +366,9 @@ async function handleModalInteraction(bot, interaction, settings, logger, t) {
     if (interaction.customId.startsWith('warn_modal_')) {
         const warnUser = require('../contextCommands/warnUser.js');
         await warnUser.handleModal(bot, interaction, t, logger);
+    } else if (interaction.customId.startsWith('report_msg_modal_')) {
+        const reportMessage = require('../contextCommands/reportMessage.js');
+        await reportMessage.handleModal(bot, interaction, t, logger);
     }
 }
 

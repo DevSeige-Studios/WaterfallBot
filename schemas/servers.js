@@ -18,6 +18,7 @@ const serverSchema = mongoose.Schema({
         expressions: { channelId: String, webhook: [String] },
         invites: { channelId: String, webhook: [String] },
         roles: { channelId: String, webhook: [String] },
+        reports: { channelId: String, webhook: [String] },
         ignoreBots: { type: Boolean, default: true }
     },
     warnThresholds: {
