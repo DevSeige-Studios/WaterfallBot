@@ -25,11 +25,20 @@ const { i18n } = require("../util/i18n.js");
 const { Server } = require("../schemas/servers.js");
 const Infractions = require("../schemas/infractions.js");
 const { processWarning } = require("../slashCommands/mod/warn.js");
+const { BLACKLIST_DURATIONS, getActiveReportBlacklist, blacklistReporter } = require("../util/reportBlacklist.js");
 
-const REPORT_COOLDOWN_MS = 5 * 60 * 1000;
+const REPORT_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 const MIN_ACCOUNT_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const MIN_SERVER_TENURE_MS = 15 * 60 * 1000;
 const recentReports = new Map();
+
+function isMemberTimedOut(member) {
+    if (!member) return false;
+    if (typeof member.isCommunicationDisabled === "function") {
+        return member.isCommunicationDisabled();
+    }
+    return Boolean(member.communicationDisabledUntilTimestamp && member.communicationDisabledUntilTimestamp > Date.now());
+}
 
 const CATEGORY_KEYS = [
     { value: "spam", key: "cat_spam" },
@@ -143,6 +152,10 @@ function buildAlertCard(message, reporter, categories, reason, tS) {
         new ButtonBuilder()
             .setCustomId(`report_action_delete_${author.id}_${message.channelId}_${message.id}`)
             .setLabel(tS("commands:reportMessage.btn_delete"))
+            .setStyle(ButtonStyle.Danger),
+        new ButtonBuilder()
+            .setCustomId(`report_action_blacklist_${reporter.id}_${message.channelId}_${message.id}`)
+            .setLabel(tS("commands:reportMessage.btn_blacklist_reporter"))
             .setStyle(ButtonStyle.Danger)
     );
 
@@ -169,7 +182,7 @@ async function markActionOnAlert(alertMessage, customIdToDisable, statusLine) {
         for (const comp of containerJson.components) {
             if (comp.type === ComponentType.ActionRow && Array.isArray(comp.components)) {
                 for (const btn of comp.components) {
-                    if (btn.custom_id === customIdToDisable) {
+                    if (btn.custom_id && (btn.custom_id === customIdToDisable || btn.custom_id.startsWith(customIdToDisable))) {
                         btn.disabled = true;
                     }
                 }
@@ -207,6 +220,13 @@ module.exports = {
         if (!interaction.memberPermissions?.has(PermissionsBitField.Flags.ViewChannel | PermissionsBitField.Flags.SendMessages)) {
             return interaction.reply({
                 content: `${e.deny} ${t("commands:reportMessage.error_no_perm")}`,
+                flags: MessageFlags.Ephemeral
+            });
+        }
+
+        if (isMemberTimedOut(interaction.member)) {
+            return interaction.reply({
+                content: `${e.deny} ${t("commands:reportMessage.error_timed_out")}`,
                 flags: MessageFlags.Ephemeral
             });
         }
@@ -256,6 +276,17 @@ module.exports = {
         }
 
         const serverData = await Server.findOne({ serverID: interaction.guildId }).lean().maxTimeMS(5000);
+        const blacklistEntry = getActiveReportBlacklist(serverData, interaction.user.id);
+        if (blacklistEntry) {
+            const msg = blacklistEntry.expiresAt
+                ? t("commands:reportMessage.error_blacklisted_until", { time: Math.floor(new Date(blacklistEntry.expiresAt).getTime() / 1000) })
+                : t("commands:reportMessage.error_blacklisted_perm");
+            return interaction.reply({
+                content: `${e.deny} ${msg}`,
+                flags: MessageFlags.Ephemeral
+            });
+        }
+
         const reportLogTarget = await getReportLogChannel(bot, interaction.guild, serverData);
         if (!reportLogTarget) {
             return interaction.reply({
@@ -339,6 +370,13 @@ module.exports = {
     },
 
     async handleModal(bot, interaction, t, logger) {
+        if (isMemberTimedOut(interaction.member)) {
+            return interaction.reply({
+                content: `${e.deny} ${t("commands:reportMessage.error_timed_out")}`,
+                flags: MessageFlags.Ephemeral
+            });
+        }
+
         const confirmField = interaction.fields.getField("confirm_valid");
         if (confirmField?.value !== true) {
             return interaction.reply({
@@ -351,10 +389,28 @@ module.exports = {
         const channelId = parts[3];
         const messageId = parts[4];
 
+        if (isOnReportCooldown(interaction.guildId, interaction.user.id, messageId)) {
+            return interaction.reply({
+                content: `${e.warning} ${t("commands:reportMessage.error_cooldown")}`,
+                flags: MessageFlags.Ephemeral
+            });
+        }
+
         const categories = interaction.fields.getStringSelectValues("categories");
         const reason = interaction.fields.getTextInputValue("reason").trim();
 
         const serverData = await Server.findOne({ serverID: interaction.guildId }).lean().maxTimeMS(5000);
+        const blacklistEntry = getActiveReportBlacklist(serverData, interaction.user.id);
+        if (blacklistEntry) {
+            const msg = blacklistEntry.expiresAt
+                ? t("commands:reportMessage.error_blacklisted_until", { time: Math.floor(new Date(blacklistEntry.expiresAt).getTime() / 1000) })
+                : t("commands:reportMessage.error_blacklisted_perm");
+            return interaction.reply({
+                content: `${e.deny} ${msg}`,
+                flags: MessageFlags.Ephemeral
+            });
+        }
+
         const reportLogTarget = await getReportLogChannel(bot, interaction.guild, serverData);
         if (!reportLogTarget) {
             return interaction.reply({
@@ -580,8 +636,111 @@ module.exports = {
                 flags: MessageFlags.Ephemeral
             });
         }
+
+        if (actionType === "blacklist") {
+            if (!interaction.memberPermissions?.has(PermissionsBitField.Flags.ModerateMembers)) {
+                return interaction.reply({
+                    content: `${e.deny} ${t("commands:reportMessage.error_no_perm_mod")}`,
+                    flags: MessageFlags.Ephemeral
+                });
+            }
+
+            if (targetUserId === interaction.user.id) {
+                return interaction.reply({
+                    content: `${e.pixel_cross} ${t("commands:reportMessage.error_blacklist_self")}`,
+                    flags: MessageFlags.Ephemeral
+                });
+            }
+
+            const member = await interaction.guild.members.fetch(targetUserId).catch(() => null);
+            if (member && member.roles.highest.position >= interaction.member.roles.highest.position && interaction.user.id !== interaction.guild.ownerId) {
+                return interaction.reply({
+                    content: `${e.pixel_cross} ${t("commands:reportMessage.error_blacklist_hierarchy")}`,
+                    flags: MessageFlags.Ephemeral
+                });
+            }
+
+            const durationSelect = new StringSelectMenuBuilder()
+                .setCustomId(`report_blacklist_duration_${targetUserId}_${interaction.message.id}`)
+                .setPlaceholder(t("commands:reportMessage.blacklist_select_placeholder"))
+                .addOptions(
+                    new StringSelectMenuOptionBuilder()
+                        .setLabel(t("commands:reportMessage.blacklist_duration_1d"))
+                        .setValue("1d"),
+                    new StringSelectMenuOptionBuilder()
+                        .setLabel(t("commands:reportMessage.blacklist_duration_7d"))
+                        .setValue("7d"),
+                    new StringSelectMenuOptionBuilder()
+                        .setLabel(t("commands:reportMessage.blacklist_duration_30d"))
+                        .setValue("30d"),
+                    new StringSelectMenuOptionBuilder()
+                        .setLabel(t("commands:reportMessage.blacklist_duration_forever"))
+                        .setValue("forever")
+                );
+
+            const row = new ActionRowBuilder().addComponents(durationSelect);
+            return interaction.reply({
+                content: t("commands:reportMessage.blacklist_select_prompt", { user: `<@${targetUserId}>` }),
+                components: [row],
+                flags: MessageFlags.Ephemeral,
+                allowedMentions: { parse: [] }
+            });
+        }
     },
 
+    async handleBlacklistSelect(bot, interaction, t, logger) {
+        if (!interaction.memberPermissions?.has(PermissionsBitField.Flags.ModerateMembers)) {
+            return interaction.reply({
+                content: `${e.deny} ${t("commands:reportMessage.error_no_perm_mod")}`,
+                flags: MessageFlags.Ephemeral
+            });
+        }
+
+        const parts = interaction.customId.split("_");
+        // report_blacklist_duration_<reporterId>_<alertMessageId>
+        const reporterId = parts[3];
+        const alertMessageId = parts[4];
+        const selected = interaction.values?.[0];
+
+        if (!Object.prototype.hasOwnProperty.call(BLACKLIST_DURATIONS, selected)) {
+            return interaction.update({
+                content: `${e.pixel_cross} ${t("common:error")}`,
+                components: []
+            });
+        }
+
+        const durationMs = BLACKLIST_DURATIONS[selected];
+        await blacklistReporter(
+            interaction.guildId,
+            reporterId,
+            durationMs,
+            `Blacklisted via report alert by ${interaction.user.tag}`,
+            interaction.user.id
+        );
+
+        const durationLabel = t(`commands:reportMessage.blacklist_duration_${selected}`);
+        const serverData = await Server.findOne({ serverID: interaction.guildId }).lean().maxTimeMS(5000);
+        const tS = i18n.getFixedT(serverData?.language || "en");
+        const alertMsg = alertMessageId
+            ? await interaction.channel?.messages?.fetch(alertMessageId).catch(() => null)
+            : null;
+        if (alertMsg) {
+            await markActionOnAlert(
+                alertMsg,
+                `report_action_blacklist_${reporterId}_`,
+                tS("commands:reportMessage.action_blacklisted", {
+                    duration: tS(`commands:reportMessage.blacklist_duration_${selected}`),
+                    mod: interaction.user.tag
+                })
+            );
+        }
+
+        return interaction.update({
+            content: `${e.pixel_check} ${t("commands:reportMessage.blacklist_success", { user: `<@${reporterId}>`, duration: durationLabel })}`,
+            components: [],
+            allowedMentions: { parse: [] }
+        });
+    },
     help: {
         name: "reportMessage",
         description: "Report a message to server moderators",
