@@ -106,27 +106,6 @@
         "moderator": "Inhoud moderator",
         "tester": "Tester"
     },
-    "suggestion": {
-        "name": "suggestie",
-        "description": "Stel commando's en functies voor de bot voor",
-        "option_type_name": "type",
-        "option_type_description": "Suggestie type",
-        "option_description_name": "omschrijving",
-        "option_description_description": "Beschrijf in detail wat u wilt toevoegen/wijzigen",
-        "option_image_name": "afbeelding",
-        "option_image_description": "Afbeelding van je suggestie",
-        "title": "{{type}} Suggestie",
-        "explanation": "**Uitleg:** {{description}}",
-        "preview_note": "Dit is hoe je suggestie wordt gezien door de ontwikkelaars.",
-        "warning": "WAARSCHUWING: Als we je verzoek betekenisloos of ongepast beschouwen, kunnen we je blokkeren voor het gebruik van de Waterfall Bot.\n-# Als je zeker weet dat je dit verzoek wilt indienen, druk op de \"Bevestig\" knop hieronder, anders druk op de \"Annuleren\" knop.",
-        "cancel": "Annuleren",
-        "confirm": "Bevestig",
-        "cancelled": "Verzoek geannuleerd.",
-        "success_title": "Suggestie succesvol verzonden!",
-        "success_description": "Je suggestie is met succesvol afgeleverd aan DevSiege Studios.\nWe zullen geen contact met je opnemen over je suggestie, tenzij je een Support Ticket opent in onze Discord server.",
-        "footer": "Suggestie verzonden door {{user}} | {{id}}",
-        "timeout": "Suggestie timed-out."
-    },
     "bugreport": {
         "name": "bugreport",
         "description": "Report a bug or issue on GitHub",
