@@ -1,0 +1,593 @@
+const {
+    ContextMenuCommandBuilder,
+    ApplicationCommandType,
+    PermissionsBitField,
+    MessageFlags,
+    ContainerBuilder,
+    SectionBuilder,
+    TextDisplayBuilder,
+    ThumbnailBuilder,
+    SeparatorBuilder,
+    SeparatorSpacingSize,
+    ActionRowBuilder,
+    ButtonBuilder,
+    ButtonStyle,
+    LabelBuilder,
+    StringSelectMenuBuilder,
+    StringSelectMenuOptionBuilder,
+    TextInputBuilder,
+    TextInputStyle,
+    ComponentType
+} = require("discord.js");
+const e = require("../data/emoji.js");
+const commandMeta = require("../util/i18n.js").getCommandMetadata();
+const { i18n } = require("../util/i18n.js");
+const { Server } = require("../schemas/servers.js");
+const Infractions = require("../schemas/infractions.js");
+const { processWarning } = require("../slashCommands/mod/warn.js");
+
+const REPORT_COOLDOWN_MS = 5 * 60 * 1000;
+const MIN_ACCOUNT_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const MIN_SERVER_TENURE_MS = 15 * 60 * 1000;
+const recentReports = new Map();
+
+const CATEGORY_KEYS = [
+    { value: "spam", key: "cat_spam" },
+    { value: "harassment", key: "cat_harassment" },
+    { value: "nsfw", key: "cat_nsfw" },
+    { value: "threats", key: "cat_threats" },
+    { value: "rules", key: "cat_rules" },
+    { value: "other", key: "cat_other" }
+];
+//
+function getReportCooldownKey(guildId, reporterId, messageId) {
+    return `${guildId}:${reporterId}:${messageId}`;
+}
+
+function isOnReportCooldown(guildId, reporterId, messageId) {
+    const key = getReportCooldownKey(guildId, reporterId, messageId);
+    const expiresAt = recentReports.get(key);
+    if (!expiresAt) return false;
+    if (Date.now() > expiresAt) {
+        recentReports.delete(key);
+        return false;
+    }
+    return true;
+}
+
+function setReportCooldown(guildId, reporterId, messageId) {
+    const key = getReportCooldownKey(guildId, reporterId, messageId);
+    recentReports.set(key, Date.now() + REPORT_COOLDOWN_MS);
+    const timer = setTimeout(() => {
+        if (recentReports.get(key) <= Date.now()) {
+            recentReports.delete(key);
+        }
+    }, REPORT_COOLDOWN_MS + 1000);
+    if (typeof timer.unref === "function") timer.unref();
+}
+
+async function getReportLogChannel(bot, guild, serverData) {
+    const reportConfig = serverData?.logs?.reports;
+    const channelId = reportConfig?.channelId;
+    if (!channelId || !Array.isArray(reportConfig?.webhook) || reportConfig.webhook.length !== 2) return null;
+    const channel = guild.channels.cache.get(channelId) || await guild.channels.fetch(channelId).catch(() => null);
+    if (!channel || !channel.isTextBased()) return null;
+    const me = guild.members.me;
+    const perms = channel.permissionsFor(me);
+    if (!perms?.has(PermissionsBitField.Flags.ViewChannel) || !perms?.has(PermissionsBitField.Flags.SendMessages)) {
+        return { channel, unwritable: true };
+    }
+    return { channel, unwritable: false };
+}
+
+function formatMessageSnapshot(message, tS) {
+    const raw = (message.content || "").trim();
+    const safeContent = raw
+        ? (raw.length > 800 ? `${raw.slice(0, 797)}...` : raw).replace(/```/g, "`\u200b``")
+        : tS("commands:reportMessage.no_text_content");
+
+    const lines = [
+        `**${tS("commands:reportMessage.message_content")}:**`,
+        raw ? `>>> ${safeContent}` : safeContent
+    ];
+
+    if (message.attachments?.size > 0) {
+        lines.push(`-# ${tS("commands:reportMessage.attachments_note", { count: message.attachments.size })}`);
+    }
+    lines.push(`-# <t:${Math.floor(message.createdTimestamp / 1000)}:F>`);
+    return lines.join("\n");
+}
+
+function buildAlertCard(message, reporter, categories, reason, tS) {
+    const author = message.author;
+    const categoryLabels = categories.map(val => {
+        const found = CATEGORY_KEYS.find(c => c.value === val);
+        return found ? `\`${tS(`commands:reportMessage.${found.key}`)}\`` : `\`${val}\``;
+    }).join(", ");
+
+    const headerSection = new SectionBuilder()
+        .setThumbnailAccessory(new ThumbnailBuilder().setURL(author.displayAvatarURL({ size: 256 })))
+        .addTextDisplayComponents(
+            new TextDisplayBuilder().setContent(`# ${e.warning} ${tS("commands:reportMessage.alert_title")}`),
+            new TextDisplayBuilder().setContent(
+                [
+                    `**${tS("commands:reportMessage.reported_user")}:** <@${author.id}> (\`${author.tag}\`)`,
+                    `**${tS("commands:reportMessage.reported_by")}:** <@${reporter.id}> (\`${reporter.tag}\`)`,
+                    `**${tS("commands:reportMessage.channel")}:** <#${message.channelId}>`
+                ].join("\n")
+            )
+        );
+
+    const detailsText = new TextDisplayBuilder().setContent(
+        [
+            `**${tS("commands:reportMessage.categories_label")}:** ${categoryLabels}`,
+            `**${tS("commands:reportMessage.reason_label")}:** ${reason}`
+        ].join("\n")
+    );
+
+    const snapshotText = new TextDisplayBuilder().setContent(formatMessageSnapshot(message, tS));
+
+    const actionRow = new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+            .setLabel(tS("commands:reportMessage.btn_jump"))
+            .setStyle(ButtonStyle.Link)
+            .setURL(message.url),
+        new ButtonBuilder()
+            .setCustomId(`report_action_warn_${author.id}_${message.channelId}_${message.id}`)
+            .setLabel(tS("commands:reportMessage.btn_warn"))
+            .setStyle(ButtonStyle.Primary),
+        new ButtonBuilder()
+            .setCustomId(`report_action_timeout_${author.id}_${message.channelId}_${message.id}`)
+            .setLabel(tS("commands:reportMessage.btn_timeout"))
+            .setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder()
+            .setCustomId(`report_action_delete_${author.id}_${message.channelId}_${message.id}`)
+            .setLabel(tS("commands:reportMessage.btn_delete"))
+            .setStyle(ButtonStyle.Danger)
+    );
+
+    return new ContainerBuilder()
+        .setAccentColor(0xEF4444)
+        .addSectionComponents(headerSection)
+        .addSeparatorComponents(new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small).setDivider(true))
+        .addTextDisplayComponents(detailsText)
+        .addSeparatorComponents(new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small).setDivider(true))
+        .addTextDisplayComponents(snapshotText)
+        .addSeparatorComponents(new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small).setDivider(true))
+        .addActionRowComponents(actionRow)
+        .addTextDisplayComponents(
+            new TextDisplayBuilder().setContent(`-# Waterfall • Message ID: ${message.id}`)
+        );
+}
+
+async function markActionOnAlert(alertMessage, customIdToDisable, statusLine) {
+    try {
+        if (!alertMessage?.editable || !alertMessage.components?.length) return;
+        const containerJson = alertMessage.components[0].toJSON();
+        if (!Array.isArray(containerJson.components)) return;
+
+        for (const comp of containerJson.components) {
+            if (comp.type === ComponentType.ActionRow && Array.isArray(comp.components)) {
+                for (const btn of comp.components) {
+                    if (btn.custom_id === customIdToDisable) {
+                        btn.disabled = true;
+                    }
+                }
+            }
+        }
+
+        const lastComp = containerJson.components[containerJson.components.length - 1];
+        if (lastComp && lastComp.type === ComponentType.TextDisplay) {
+            lastComp.content = `${lastComp.content}\n-# ${e.pixel_check} ${statusLine}`;
+        }
+
+        await alertMessage.edit({
+            components: [containerJson],
+            flags: MessageFlags.IsComponentsV2
+        });
+    } catch {
+        //
+    }
+}
+//
+module.exports = {
+    data: new ContextMenuCommandBuilder()
+        .setName("Report to Mods")
+        .setNameLocalizations(commandMeta.reportMessage?.name || {})
+        .setType(ApplicationCommandType.Message)
+        .setDefaultMemberPermissions(PermissionsBitField.Flags.ViewChannel | PermissionsBitField.Flags.SendMessages),
+    integration_types: [0],
+    contexts: [0],
+    dev: false,
+    mod: false,
+    beta: false,
+    explicit: false,
+
+    async execute(bot, interaction, funcs, settings, logger, t) {
+        if (!interaction.memberPermissions?.has(PermissionsBitField.Flags.ViewChannel | PermissionsBitField.Flags.SendMessages)) {
+            return interaction.reply({
+                content: `${e.deny} ${t("commands:reportMessage.error_no_perm")}`,
+                flags: MessageFlags.Ephemeral
+            });
+        }
+
+        if (Date.now() - interaction.user.createdTimestamp < MIN_ACCOUNT_AGE_MS) {
+            return interaction.reply({
+                content: `${e.pixel_cross} ${t("commands:reportMessage.error_account_age")}`,
+                flags: MessageFlags.Ephemeral
+            });
+        }
+
+        if (!interaction.member?.joinedTimestamp || (Date.now() - interaction.member.joinedTimestamp < MIN_SERVER_TENURE_MS)) {
+            return interaction.reply({
+                content: `${e.pixel_cross} ${t("commands:reportMessage.error_server_tenure")}`,
+                flags: MessageFlags.Ephemeral
+            });
+        }
+
+        const targetMessage = interaction.targetMessage;
+
+        if (targetMessage.author.id === interaction.user.id) {
+            return interaction.reply({
+                content: `${e.pixel_cross} ${t("commands:reportMessage.error_self")}`,
+                flags: MessageFlags.Ephemeral
+            });
+        }
+
+        if (targetMessage.author.id === bot.user.id) {
+            return interaction.reply({
+                content: `${e.pixel_cross} ${t("commands:reportMessage.error_bot")}`,
+                flags: MessageFlags.Ephemeral
+            });
+        }
+
+        if (targetMessage.author.bot) {
+            return interaction.reply({
+                content: `${e.pixel_cross} ${t("commands:reportMessage.error_other_bot")}`,
+                flags: MessageFlags.Ephemeral
+            });
+        }
+
+        if (isOnReportCooldown(interaction.guildId, interaction.user.id, targetMessage.id)) {
+            return interaction.reply({
+                content: `${e.warning} ${t("commands:reportMessage.error_cooldown")}`,
+                flags: MessageFlags.Ephemeral
+            });
+        }
+
+        const serverData = await Server.findOne({ serverID: interaction.guildId }).lean().maxTimeMS(5000);
+        const reportLogTarget = await getReportLogChannel(bot, interaction.guild, serverData);
+        if (!reportLogTarget) {
+            return interaction.reply({
+                content: `${e.pixel_cross} ${t("commands:reportMessage.error_not_configured")}`,
+                flags: MessageFlags.Ephemeral
+            });
+        }
+        if (reportLogTarget.unwritable) {
+            return interaction.reply({
+                content: `${e.pixel_cross} ${t("commands:reportMessage.error_channel_unwritable")}`,
+                flags: MessageFlags.Ephemeral
+            });
+        }
+
+        const categorySelect = new StringSelectMenuBuilder()
+            .setCustomId("categories")
+            .setPlaceholder(t("commands:reportMessage.modal_category_placeholder").slice(0, 100))
+            .setMinValues(1)
+            .setMaxValues(3)
+            .setRequired(true)
+            .addOptions(
+                CATEGORY_KEYS.map(c =>
+                    new StringSelectMenuOptionBuilder()
+                        .setLabel(t(`commands:reportMessage.${c.key}`).slice(0, 100))
+                        .setValue(c.value)
+                )
+            );
+
+        const categoryLabel = new LabelBuilder()
+            .setLabel(t("commands:reportMessage.modal_category_label").slice(0, 45))
+            .setDescription(t("commands:reportMessage.modal_category_desc").slice(0, 100))
+            .setStringSelectMenuComponent(categorySelect);
+
+        const reasonInput = new TextInputBuilder()
+            .setCustomId("reason")
+            .setStyle(TextInputStyle.Paragraph)
+            .setPlaceholder(t("commands:reportMessage.modal_reason_placeholder").slice(0, 100))
+            .setRequired(true)
+            .setMinLength(5)
+            .setMaxLength(500);
+
+        const reasonLabel = new LabelBuilder()
+            .setLabel(t("commands:reportMessage.modal_reason_label").slice(0, 45))
+            .setDescription(t("commands:reportMessage.modal_reason_desc").slice(0, 100))
+            .setTextInputComponent(reasonInput);
+
+        const targetInfoText = new TextDisplayBuilder()
+            .setContent(
+                [
+                    t("commands:reportMessage.modal_target_info", {
+                        user: targetMessage.author.tag,
+                        channelId: targetMessage.channelId
+                    }),
+                    `-# ${t("commands:reportMessage.modal_discord_disclaimer")}`
+                ].join("\n")
+            );
+
+        const confirmCheckboxLabel = {
+            type: ComponentType.Label,
+            label: t("commands:reportMessage.modal_confirm_label").slice(0, 45),
+            description: t("commands:reportMessage.modal_confirm_desc").slice(0, 100),
+            component: {
+                type: 23, 
+                custom_id: "confirm_valid",
+                default: false
+            }
+        };
+
+        const modalPayload = {
+            custom_id: `report_msg_modal_${targetMessage.channelId}_${targetMessage.id}`,
+            title: t("commands:reportMessage.modal_title").slice(0, 45),
+            components: [
+                targetInfoText,
+                categoryLabel,
+                reasonLabel,
+                confirmCheckboxLabel
+            ]
+        };
+
+        await interaction.showModal(modalPayload);
+    },
+
+    async handleModal(bot, interaction, t, logger) {
+        const confirmField = interaction.fields.getField("confirm_valid");
+        if (confirmField?.value !== true) {
+            return interaction.reply({
+                content: `${e.pixel_cross} ${t("commands:reportMessage.error_confirm_required")}`,
+                flags: MessageFlags.Ephemeral
+            });
+        }
+
+        const parts = interaction.customId.split("_");
+        const channelId = parts[3];
+        const messageId = parts[4];
+
+        const categories = interaction.fields.getStringSelectValues("categories");
+        const reason = interaction.fields.getTextInputValue("reason").trim();
+
+        const serverData = await Server.findOne({ serverID: interaction.guildId }).lean().maxTimeMS(5000);
+        const reportLogTarget = await getReportLogChannel(bot, interaction.guild, serverData);
+        if (!reportLogTarget) {
+            return interaction.reply({
+                content: `${e.pixel_cross} ${t("commands:reportMessage.error_not_configured")}`,
+                flags: MessageFlags.Ephemeral
+            });
+        }
+        if (reportLogTarget.unwritable) {
+            return interaction.reply({
+                content: `${e.pixel_cross} ${t("commands:reportMessage.error_channel_unwritable")}`,
+                flags: MessageFlags.Ephemeral
+            });
+        }
+
+        const targetChannel = interaction.guild.channels.cache.get(channelId)
+            || await interaction.guild.channels.fetch(channelId).catch(() => null);
+        const targetMessage = targetChannel?.isTextBased()
+            ? await targetChannel.messages.fetch(messageId).catch(() => null)
+            : null;
+
+        if (!targetMessage) {
+            return interaction.reply({
+                content: `${e.pixel_cross} ${t("commands:reportMessage.error_message_not_found")}`,
+                flags: MessageFlags.Ephemeral
+            });
+        }
+
+        const tS = i18n.getFixedT(serverData?.language || "en");
+        const alertCard = buildAlertCard(targetMessage, interaction.user, categories, reason, tS);
+
+        await reportLogTarget.channel.send({
+            components: [alertCard],
+            flags: MessageFlags.IsComponentsV2,
+            allowedMentions: { parse: [] }
+        });
+
+        setReportCooldown(interaction.guildId, interaction.user.id, targetMessage.id);
+
+        const confirmContainer = new ContainerBuilder()
+            .setAccentColor(0x22C55E)
+            .addTextDisplayComponents(
+                new TextDisplayBuilder().setContent(`## ${e.pixel_check} ${t("commands:reportMessage.submitted_title")}`),
+                new TextDisplayBuilder().setContent(t("commands:reportMessage.submitted_desc"))
+            )
+            .addSeparatorComponents(new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small).setDivider(true))
+            .addTextDisplayComponents(new TextDisplayBuilder().setContent("-# Waterfall"));
+
+        await interaction.reply({
+            components: [confirmContainer],
+            flags: MessageFlags.Ephemeral | MessageFlags.IsComponentsV2
+        });
+    },
+
+    async handleButton(bot, interaction, t, logger) {
+        const parts = interaction.customId.split("_");
+        // report_action_<type>_<authorId>_<channelId>_<messageId>
+        const actionType = parts[2];
+        const targetUserId = parts[3];
+        const channelId = parts[4];
+        const messageId = parts[5];
+
+        if (actionType === "warn") {
+            if (!interaction.memberPermissions?.has(PermissionsBitField.Flags.ModerateMembers)) {
+                return interaction.reply({
+                    content: `${e.deny} ${t("commands:reportMessage.error_no_perm_mod")}`,
+                    flags: MessageFlags.Ephemeral
+                });
+            }
+
+            const targetUser = await bot.users.fetch(targetUserId).catch(() => null);
+            if (!targetUser) {
+                return interaction.reply({
+                    content: `${e.pixel_cross} User not found.`,
+                    flags: MessageFlags.Ephemeral
+                });
+            }
+
+            if (targetUser.bot) {
+                return interaction.reply({
+                    content: `${e.pixel_cross} ${t("commands:warn.error_bot")}`,
+                    flags: MessageFlags.Ephemeral
+                });
+            }
+
+            if (targetUser.id === interaction.user.id) {
+                return interaction.reply({
+                    content: `${e.pixel_cross} ${t("commands:warn.error_self")}`,
+                    flags: MessageFlags.Ephemeral
+                });
+            }
+
+            const member = await interaction.guild.members.fetch(targetUser.id).catch(() => null);
+            if (member && member.roles.highest.position >= interaction.member.roles.highest.position && interaction.user.id !== interaction.guild.ownerId) {
+                return interaction.reply({
+                    content: `${e.pixel_cross} ${t("commands:warn.error_hierarchy")}`,
+                    flags: MessageFlags.Ephemeral
+                });
+            }
+
+            const warnReason = `Reported message in <#${channelId}> (ID: ${messageId})`;
+            await processWarning(bot, interaction, targetUser, warnReason, t, logger);
+
+            const serverData = await Server.findOne({ serverID: interaction.guildId }).lean().maxTimeMS(5000);
+            const tS = i18n.getFixedT(serverData?.language || "en");
+            await markActionOnAlert(
+                interaction.message,
+                interaction.customId,
+                tS("commands:reportMessage.action_warned", { mod: interaction.user.tag })
+            );
+            return;
+        }
+
+        if (actionType === "timeout") {
+            if (!interaction.memberPermissions?.has(PermissionsBitField.Flags.ModerateMembers)) {
+                return interaction.reply({
+                    content: `${e.deny} ${t("commands:reportMessage.error_no_perm_mod")}`,
+                    flags: MessageFlags.Ephemeral
+                });
+            }
+
+            const member = await interaction.guild.members.fetch(targetUserId).catch(() => null);
+            if (!member) {
+                return interaction.reply({
+                    content: `${e.pixel_cross} ${t("commands:timeout.error_not_found")}`,
+                    flags: MessageFlags.Ephemeral
+                });
+            }
+
+            if (member.id === interaction.guild.ownerId) {
+                return interaction.reply({
+                    content: `${e.pixel_cross} ${t("commands:timeout.error_owner")}`,
+                    flags: MessageFlags.Ephemeral
+                });
+            }
+
+            if (member.roles.highest.position >= interaction.member.roles.highest.position && interaction.user.id !== interaction.guild.ownerId) {
+                return interaction.reply({
+                    content: `${e.pixel_cross} ${t("commands:timeout.error_hierarchy")}`,
+                    flags: MessageFlags.Ephemeral
+                });
+            }
+
+            if (!member.moderatable) {
+                return interaction.reply({
+                    content: `${e.pixel_cross} ${t("commands:timeout.error_not_moderatable")}`,
+                    flags: MessageFlags.Ephemeral
+                });
+            }
+
+            if (!interaction.guild.members.me?.permissions.has(PermissionsBitField.Flags.ModerateMembers)) {
+                return interaction.reply({
+                    content: `${e.pixel_cross} ${t("commands:timeout.error_not_moderatable")}`,
+                    flags: MessageFlags.Ephemeral
+                });
+            }
+
+            const durationMs = 60 * 60 * 1000;
+            const reason = `Reported message in #${channelId} (ID: ${messageId}) by ${interaction.user.tag}`;
+            await member.timeout(durationMs, reason);
+
+            await Infractions.create({
+                serverID: interaction.guildId,
+                userID: member.id,
+                type: "timeout",
+                reason,
+                duration: durationMs,
+                moderatorID: interaction.user.id
+            });
+
+            const serverData = await Server.findOne({ serverID: interaction.guildId }).lean().maxTimeMS(5000);
+            const tS = i18n.getFixedT(serverData?.language || "en");
+            await markActionOnAlert(
+                interaction.message,
+                interaction.customId,
+                tS("commands:reportMessage.action_timed_out", { mod: interaction.user.tag })
+            );
+
+            return interaction.reply({
+                content: `${e.pixel_check} ${t("commands:reportMessage.action_timeout_success", { user: member.user.tag })}`,
+                flags: MessageFlags.Ephemeral
+            });
+        }
+
+        if (actionType === "delete") {
+            if (!interaction.memberPermissions?.has(PermissionsBitField.Flags.ManageMessages)) {
+                return interaction.reply({
+                    content: `${e.deny} ${t("commands:reportMessage.error_no_perm_delete")}`,
+                    flags: MessageFlags.Ephemeral
+                });
+            }
+
+            const targetChannel = interaction.guild.channels.cache.get(channelId)
+                || await interaction.guild.channels.fetch(channelId).catch(() => null);
+            const targetMsg = targetChannel?.isTextBased()
+                ? await targetChannel.messages.fetch(messageId).catch(() => null)
+                : null;
+
+            const serverData = await Server.findOne({ serverID: interaction.guildId }).lean().maxTimeMS(5000);
+            const tS = i18n.getFixedT(serverData?.language || "en");
+
+            if (!targetMsg) {
+                await markActionOnAlert(
+                    interaction.message,
+                    interaction.customId,
+                    tS("commands:reportMessage.action_deleted", { mod: interaction.user.tag })
+                );
+                return interaction.reply({
+                    content: `${e.warning} ${t("commands:reportMessage.action_already_deleted")}`,
+                    flags: MessageFlags.Ephemeral
+                });
+            }
+
+            await targetMsg.delete();
+
+            await markActionOnAlert(
+                interaction.message,
+                interaction.customId,
+                tS("commands:reportMessage.action_deleted", { mod: interaction.user.tag })
+            );
+
+            return interaction.reply({
+                content: `${e.pixel_check} ${t("commands:reportMessage.action_delete_success")}`,
+                flags: MessageFlags.Ephemeral
+            });
+        }
+    },
+
+    help: {
+        name: "reportMessage",
+        description: "Report a message to server moderators",
+        category: "Moderation",
+        permissions: [],
+        botPermissions: ["SendMessages"],
+        created: Date.now()
+    }
+};

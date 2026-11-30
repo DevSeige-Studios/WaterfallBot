@@ -2,6 +2,7 @@ const { Events, AuditLogEvent, PermissionFlagsBits } = require('discord.js');
 const modLog = require('../util/modLog.js');
 const logger = require('../logger.js');
 const { settings } = require('../util/settingsModule.js');
+const { syncChannelOverwriteUpdate, isOverwriteLogSuppressed } = require('../util/channelLocks.js');
 
 const pendingUpdates = new Map();
 const BATCH_TIMEOUT = 2000;
@@ -10,6 +11,7 @@ module.exports = {
     name: Events.ChannelUpdate,
     async execute(bot, oldChannel, newChannel) {
         try {
+            syncChannelOverwriteUpdate(oldChannel, newChannel);
             const changes = [];
 
             if (oldChannel.name !== newChannel.name) {
@@ -69,6 +71,10 @@ module.exports = {
                 }
             } else if (oldPerms || newPerms) {
                 hasPermissionChanges = true;
+            }
+
+            if (hasPermissionChanges && isOverwriteLogSuppressed(newChannel.guild.id, newChannel.id)) {
+                hasPermissionChanges = false;
             }
 
             if (oldChannel.bitrate !== newChannel.bitrate) {

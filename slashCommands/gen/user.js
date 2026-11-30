@@ -171,7 +171,6 @@ async function generateUserProfile(bot, interaction, target, t, settings) {
         .addTextDisplayComponents(
             new TextDisplayBuilder().setContent([
                 `# ${title}`,
-                ...(badgeArray.length ? [`### ${t('commands:user.badges')}\n${badgeArray.join(' ')}`] : []),
                 `-# **${t('commands:user.created_date') || 'Created at'}:** <t:${Math.floor(target.createdTimestamp / 1000)}:F>`,
                 ...(interaction.guild && member?.joinedTimestamp
                     ? [`-# **${t('commands:user.joined_date') || 'Joined at'}:** <t:${Math.floor(member.joinedTimestamp / 1000)}:F>`]
@@ -196,6 +195,10 @@ async function generateUserProfile(bot, interaction, target, t, settings) {
     );
 
     let description = `### ${t('commands:user.username_id')}\n${usernameDisplay} | ${target.id}`;
+
+    if (badgeArray.length) {
+        description += `\n\n### ${t('commands:user.badges')}\n${badgeArray.join(' ')}`;
+    }
 
     let clanTag;
     if (user.clan) {

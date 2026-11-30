@@ -1,14 +1,14 @@
 # Waterfall Commands
 
-*Last updated: Sun, 08 Nov 2026 07:45:37 GMT*
+*Last updated: Mon, 30 Nov 2026 18:30:13 GMT*
 
 ## Commands
 
 - 🤖 **Bot** (8)
-- 💻 **Dev** (13)
+- 💻 **Dev** (14)
 - 🎲 **Games** (4)
 - 🧭 **General** (9)
-- 🛡️ **Moderation** (9)
+- 🛡️ **Moderation** (11)
 - ⚙️ **Utility** (7)
 
 ---
@@ -156,6 +156,16 @@ Github repository management (DEV ONLY)
 `🔧 Developer Only`
 
 Send mail to a user or everyone (DEV ONLY)
+
+**Required Permissions:** Developer
+
+---
+
+### `/profile-stats`
+
+`🔧 Developer Only`
+
+Show most used server bot profiles and usage stats (DEV ONLY)
 
 **Required Permissions:** Developer
 
@@ -367,6 +377,16 @@ Set the server language
 
 ---
 
+### `/lock`
+
+Lock a channel or all public channels for raid emergencies
+
+**Required Permissions:** ManageChannels
+
+**Bot Permissions:** ManageChannels
+
+---
+
 ### `/logs`
 
 Configure server logging
@@ -419,6 +439,16 @@ Timeout a user for a specific duration
 **Required Permissions:** ModerateMembers
 
 **Bot Permissions:** ModerateMembers
+
+---
+
+### `/unlock`
+
+Unlock a channel or all locked channels
+
+**Required Permissions:** ManageChannels
+
+**Bot Permissions:** ManageChannels
 
 ---
 

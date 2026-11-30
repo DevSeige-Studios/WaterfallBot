@@ -12,7 +12,8 @@ const LOG_GROUP_MAP = {
     'channels': 'channels',
     'expressions': 'expressions',
     'invites': 'invites',
-    'roles': 'roles'
+    'roles': 'roles',
+    'reports': 'reports'
 };
 //
 module.exports = {
@@ -42,6 +43,7 @@ module.exports = {
                             { name: 'Expressions (Emojis + Stickers)', value: 'expressions', name_localizations: commandMeta.logs.type_expressions },
                             { name: 'Invites (Create + Delete)', value: 'invites', name_localizations: commandMeta.logs.type_invites },
                             { name: 'Roles (Create + Update + Delete)', value: 'roles', name_localizations: commandMeta.logs.type_roles },
+                            { name: 'Reports (User Message Reports)', value: 'reports', name_localizations: commandMeta.logs.type_reports },
                             { name: 'All Log Types', value: 'all', name_localizations: commandMeta.logs.type_all }
                         )
                 )
@@ -74,6 +76,7 @@ module.exports = {
                             { name: 'Expressions', value: 'expressions', name_localizations: commandMeta.logs.type_expressions },
                             { name: 'Invites', value: 'invites', name_localizations: commandMeta.logs.type_invites },
                             { name: 'Roles', value: 'roles', name_localizations: commandMeta.logs.type_roles },
+                            { name: 'Reports', value: 'reports', name_localizations: commandMeta.logs.type_reports },
                             { name: 'All Log Types', value: 'all', name_localizations: commandMeta.logs.type_all }
                         )
                 )

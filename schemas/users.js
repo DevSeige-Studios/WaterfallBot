@@ -32,6 +32,8 @@ const userSchema = mongoose.Schema({
         count: { type: Number, default: 0 }
     },
     lastBuckshotGuide: { type: Date, default: null },
+    connect4WinStreak: { type: Number, default: 0 },
+    connect4BestStreak: { type: Number, default: 0 },
     banned: { type: Boolean, default: false }
 }, { versionKey: false });
 
