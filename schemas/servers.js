@@ -41,6 +41,13 @@ const serverSchema = mongoose.Schema({
         userID: String,
         bannedAt: { type: Date, default: Date.now }
     }],
+    reportBlacklist: [{
+        userID: { type: String, required: true },
+        expiresAt: { type: Date, default: null },
+        reason: { type: String, default: null },
+        moderatorID: { type: String, default: null },
+        createdAt: { type: Date, default: Date.now }
+    }],
     memberStats: {
         totalMembers: { type: Number, default: 0 },
         botCount: { type: Number, default: 0 },
