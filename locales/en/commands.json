@@ -1354,7 +1354,7 @@
         "invalid_duration": "Invalid duration format. Examples: `10m`, `1h`, `1d` (max 30d).",
         "error_permission": "You need the **Manage Channels** permission to use this command.",
         "error_bot_permission": "I need the **Manage Channels** permission to lock channels.",
-        "error_hidden": "This channel is hidden from @everyone — there's no need to lock it.",
+        "error_hidden": "This channel is hidden from everyone, there's no need to lock it.",
         "error_generic": "Failed to lock channel: {{error}}"
     },
     "unlock": {
