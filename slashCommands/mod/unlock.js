@@ -223,6 +223,6 @@ module.exports = {
         category: "Moderation",
         permissions: ["ManageChannels"],
         botPermissions: ["ManageChannels"],
-        created: Date.now()
+        created: 1796068030
     }
 };
