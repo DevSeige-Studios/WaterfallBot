@@ -106,27 +106,6 @@
         "moderator": "Moderatore Di Contenuti",
         "tester": "Tester"
     },
-    "suggestion": {
-        "name": "suggerimento",
-        "description": "Suggerisci Comandi o Funzioni per il bot",
-        "option_type_name": "tipo",
-        "option_type_description": "Tipo Di Suggerimento",
-        "option_description_name": "descrizione",
-        "option_description_description": "Descrivi dettagliatamente cosa vuoi aggiungere/modificare",
-        "option_image_name": "immagine",
-        "option_image_description": "Immagine sul tuo suggerimento",
-        "title": "Suggerimento {{type}}",
-        "explanation": "**Spiegazione:** {{description}}",
-        "preview_note": "Questo è come il tuo suggerimento sarà visualizzato agli sviluppatori.",
-        "warning": "ATTENZIONE: Se consideriamo la tua richiesta inutile o inappropriata possiamo impedirti di usare il Bot Waterfall.\n-# Se sei sicuro di voler inviare questa richiesta, premi il pulsante \"Conferma\" sotto altrimenti premi il pulsante \"Annulla \".",
-        "cancel": "Annulla",
-        "confirm": "Conferma",
-        "cancelled": "Richiesta cancellata.",
-        "success_title": "Suggerimento inviato con successo!",
-        "success_description": "Your suggestion has been successfully delivered to DevSiege Studios.\nWe won't contact you about your suggestion unless you open a Support Ticket in our Discord Server.",
-        "footer": "Suggestion sent by {{user}} | {{id}}",
-        "timeout": "Suggestion timed out."
-    },
     "bugreport": {
         "name": "bugreport",
         "description": "Report a bug or issue on GitHub",
