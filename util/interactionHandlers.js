@@ -230,6 +230,11 @@ async function handleButtonInteraction(bot, interaction, users, settings, logger
 
 async function handleSelectMenuInteraction(bot, interaction, settings, logger) {
     const t = i18n.getFixedT(interaction.locale);
+    if (interaction.customId.startsWith("report_blacklist_duration_")) {
+        const reportMessage = require('../contextCommands/reportMessage.js');
+        await reportMessage.handleBlacklistSelect(bot, interaction, t, logger);
+        return;
+    }
     if (interaction.customId.startsWith("help_category_")) {
         const allowedUserId = interaction.customId.split("_")[2];
 
