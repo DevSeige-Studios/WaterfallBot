@@ -54,6 +54,6 @@ module.exports = {
         category: "Bot",
         permissions: [],
         botPermissions: [],
-        created: Date.now()
+        created: 1796068030
     }
 };
