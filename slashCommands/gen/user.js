@@ -76,9 +76,9 @@ async function generateUserProfile(bot, interaction, target, t, settings) {
     if (!user) return interaction.editReply({ content: `${e.pixel_cross} ${t('commands:user.not_found')}`, flags: MessageFlags.Ephemeral });
 
     const flags = user.public_flags !== null ? user.public_flags : user.flags;
-    let badges = translateFlags(flags);
-
-    let badgeArray = badges ? badges.split(' ') : [];
+    // ln.199
+    // const badges = translateFlags(flags);
+    // const badgeArray = badges ? badges.split(' ') : [];
 
     let botBadges = '';
     if (settings.devs.includes(target.id)) {
@@ -196,9 +196,10 @@ async function generateUserProfile(bot, interaction, target, t, settings) {
 
     let description = `### ${t('commands:user.username_id')}\n${usernameDisplay} | ${target.id}`;
 
-    if (badgeArray.length) {
-        description += `\n\n### ${t('commands:user.badges')}\n${badgeArray.join(' ')}`;
-    }
+    // api barely exposes badges
+    // if (badgeArray.length) {
+    //     description += `\n\n### ${t('commands:user.badges')}\n${badgeArray.join(' ')}`;
+    // }
 
     let clanTag;
     if (user.clan) {
