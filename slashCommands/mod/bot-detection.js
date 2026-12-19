@@ -1,7 +1,7 @@
 const {
     SlashCommandBuilder, PermissionFlagsBits, MessageFlags, ContainerBuilder,
     SectionBuilder, TextDisplayBuilder, ThumbnailBuilder, SeparatorBuilder,
-    SeparatorSpacingSize, ActionRowBuilder, ButtonBuilder, ButtonStyle
+    SeparatorSpacingSize, ActionRowBuilder, ButtonBuilder, ButtonStyle, StringSelectMenuBuilder
 } = require("discord.js");
 const commandMeta = require("../../util/i18n.js").getCommandMetadata();
 const e = require("../../data/emoji.js");
@@ -81,6 +81,10 @@ async function handleSetup(bot, interaction, t, logger) {
     const state = {
         currentPage: 1,
         enabled: existingSettings?.enabled || false,
+        initialEnabled: existingSettings?.enabled || false,
+        initialDetectionLevel: existingSettings?.detectionLevel || 'optimal',
+        detectionLevel: ['low', 'optimal', 'high', 'aggressive'].includes(existingSettings?.detectionLevel) ? existingSettings.detectionLevel : 'optimal',
+        detectionLevelStartedAt: existingSettings?.detectionLevelStartedAt || null,
         allowTimeout: existingSettings?.allowTimeout ?? true,
         allowKick: existingSettings?.allowKick || false,
         logAlerts: existingSettings?.logAlerts ?? true,
@@ -160,6 +164,11 @@ async function handleSetup(bot, interaction, t, logger) {
                 state.allowKick = !state.allowKick;
             } else if (customId === 'bd_toggle_log') {
                 state.logAlerts = !state.logAlerts;
+            } else if (customId === 'bd_detection_level' && i.isStringSelectMenu()) {
+                const selectedLevel = i.values[0];
+                if (['low', 'optimal', 'high', 'aggressive'].includes(selectedLevel)) {
+                    state.detectionLevel = selectedLevel;
+                }
             } else if (customId.startsWith('bd_check_')) {
                 const checkName = customId.replace('bd_check_', '');
                 if (state.checks.hasOwnProperty(checkName)) {
@@ -301,13 +310,6 @@ function createSetupPages(state, t, bot, logsConfigured) {
             )
     );
 
-    page1.addSeparatorComponents(
-        new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small).setDivider(true)
-    );
-    page1.addTextDisplayComponents(
-        new TextDisplayBuilder().setContent(`-# *${t('commands:bot_detection.page_label')} 1 / 3*`)
-    );
-
     const page1Row1 = new ActionRowBuilder().addComponents(
         new ButtonBuilder()
             .setCustomId('bd_save')
@@ -333,6 +335,23 @@ function createSetupPages(state, t, bot, logsConfigured) {
             .setEmoji(parseEmoji(e.arrow_fwd))
     );
 
+    const detectionLevelMenu = new StringSelectMenuBuilder()
+        .setCustomId('bd_detection_level')
+        .setPlaceholder(`Detection level: ${state.detectionLevel}`)
+        .addOptions(
+            { label: 'Low', value: 'low', description: 'Existing checks and setup options' },
+            { label: 'Optimal', value: 'optimal', description: 'First-message checks with a 20-second greeting check' },
+            { label: 'High', value: 'high', description: 'Also rechecks users inactive for 7 days' },
+            { label: 'Aggressive', value: 'aggressive', description: 'Also rechecks users inactive for 3 days' }
+        );
+
+    page1.addActionRowComponents(new ActionRowBuilder().addComponents(detectionLevelMenu));
+    page1.addSeparatorComponents(
+        new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small).setDivider(true)
+    );
+    page1.addTextDisplayComponents(
+        new TextDisplayBuilder().setContent(`-# *${t('commands:bot_detection.page_label')} 1 / 3*`)
+    );
     page1.addActionRowComponents(page1Row1);
     page1.addActionRowComponents(page1Row2);
     pages.push(page1);
@@ -546,8 +565,16 @@ function createSetupPages(state, t, bot, logsConfigured) {
 
 async function saveConfiguration(interaction, state, t, logger) {
     try {
+        const shouldRestartObservationWindow = state.detectionLevel !== state.initialDetectionLevel ||
+            (!state.initialEnabled && state.enabled) ||
+            !state.detectionLevelStartedAt;
+        const detectionLevelStartedAt = shouldRestartObservationWindow
+            ? new Date()
+            : state.detectionLevelStartedAt;
         await botDetection.saveSettings(interaction.guild.id, {
             enabled: state.enabled,
+            detectionLevel: state.detectionLevel,
+            detectionLevelStartedAt,
             allowTimeout: state.allowTimeout,
             allowKick: state.allowKick,
             logAlerts: state.logAlerts,
@@ -645,6 +672,7 @@ async function handleStatus(bot, interaction, t, logger) {
             );
 
         let coreStatus = `### ${t('commands:bot_detection.core_settings')}\n`;
+        coreStatus += `Detection level: **${({ low: 'Low', optimal: 'Optimal', high: 'High', aggressive: 'Aggressive' })[settings.detectionLevel] || 'Optimal'}**\n`;
         coreStatus += `${settings.allowTimeout ? e.checkmark_green : e.red_point} ${t('commands:bot_detection.allow_timeout')}\n`;
         coreStatus += `${settings.allowKick ? e.checkmark_green : e.red_point} ${t('commands:bot_detection.allow_kick')}\n`;
         coreStatus += `${settings.logAlerts && logsConfigured ? e.checkmark_green : e.red_point} ${t('commands:bot_detection.log_alerts')}`;
