@@ -64,10 +64,8 @@ function getPlayerColors(isPVE = false, difficulty = 'normal') {
 setInterval(() => {
     const now = Date.now();
     for (const [gameId, game] of activeGames.entries()) {
-        if (now - game.lastInteraction > GAME_TIMEOUT_MS) {
-            userToGame.delete(game.challengerId);
-            if (game.opponentId) userToGame.delete(game.opponentId);
-            activeGames.delete(gameId);
+        if (game.accepted && now - game.lastInteraction > GAME_TIMEOUT_MS) {
+            void expireGame(game.bot, gameId, game);
         }
     }
 }, 60000);
@@ -188,6 +186,72 @@ function buildForfeitButton(gameId, t, disabled = false) {
         .setEmoji('🏳️')
         .setDisabled(disabled);
 }
+
+function buildExpiredGameComponents(gameId, game) {
+    const t = game.t;
+    const container = new ContainerBuilder()
+        .setAccentColor(game.difficulty === 'nightmare' ? 0x9D00FF : 0x99AAB5);
+
+    if (game.type === 'PVE') {
+        container.addSectionComponents(
+            new SectionBuilder()
+                .addTextDisplayComponents(
+                    new TextDisplayBuilder().setContent(`## ${e.discord_orbs} ${t('commands:connect4.title')}${getStreakBadge(game.playerStreaks?.[game.userSide])}`),
+                    new TextDisplayBuilder().setContent(t('commands:connect4.game_vs_ai_diff', {
+                        difficulty: t(`commands:connect4.difficulty_${game.difficulty || 'hard'}`),
+                        playerColor: game.colors.p1.emoji,
+                        aiColor: game.colors.p2.emoji
+                    }))
+                )
+                .setButtonAccessory(buildForfeitButton(gameId, t, true))
+        );
+    } else {
+        container.addSectionComponents(
+            new SectionBuilder()
+                .addTextDisplayComponents(
+                    new TextDisplayBuilder().setContent(`## ${e.discord_orbs} ${t('commands:connect4.title')}`),
+                    new TextDisplayBuilder().setContent(`-# ${game.colors.p1.emoji} <@${game.challengerId}> vs ${game.colors.p2.emoji} <@${game.opponentId}>`)
+                )
+                .setButtonAccessory(buildForfeitButton(gameId, t, true))
+        );
+    }
+
+    container.addSeparatorComponents(new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small).setDivider(true));
+    if (game.lastInfo?.attachmentName) {
+        container.addMediaGalleryComponents(
+            new MediaGalleryBuilder().addItems(
+                new MediaGalleryItemBuilder()
+                    .setURL(`attachment://${game.lastInfo.attachmentName}`)
+                    .setDescription(t('commands:connect4.title'))
+            )
+        );
+        container.addSeparatorComponents(new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small).setDivider(true));
+    }
+    container.addActionRowComponents(buildGameComponents(gameId, t, game.board, false, true));
+    container.addTextDisplayComponents(new TextDisplayBuilder().setContent('-# • Game Expired'));
+
+    return game.type === 'PVP'
+        ? [new TextDisplayBuilder().setContent(`<@${game.challengerId}> <@${game.opponentId}>`), container]
+        : [container];
+}
+
+async function expireGame(bot, gameId, game) {
+    if (activeGames.get(gameId) !== game) return;
+    removeGame(gameId);
+
+    try {
+        const channel = await bot.channels.fetch(game.channelId);
+        if (!channel?.isTextBased()) {
+            logger.warn(`[Connect4] Could not update expired game ${gameId}: channel is unavailable.`);
+            return;
+        }
+
+        const message = await channel.messages.fetch(game.messageId);
+        await message.edit({ components: buildExpiredGameComponents(gameId, game) });
+    } catch (error) {
+        logger.error(`[Connect4] Failed to update expired game ${gameId}:`, error);
+    }
+}
 //
 module.exports = {
     data: new SlashCommandBuilder()
@@ -300,7 +364,8 @@ module.exports = {
                         )
                     );
 
-                const reply = await interaction.reply({ components: [new TextDisplayBuilder().setContent(`<@${opponent.id}>`), challengeContainer], flags: MessageFlags.IsComponentsV2 });
+                await interaction.reply({ components: [new TextDisplayBuilder().setContent(`<@${opponent.id}>`), challengeContainer], flags: MessageFlags.IsComponentsV2 });
+                const reply = await interaction.fetchReply();
 
                 const colors = getPlayerColors(false);
                 activeGames.set(gameId, {
@@ -314,7 +379,9 @@ module.exports = {
                     messageId: reply.id,
                     channelId: interaction.channelId,
                     interaction: interaction,
-                    colors: colors
+                    colors: colors,
+                    bot,
+                    t
                 });
                 userToGame.set(userId, gameId);
                 userToGame.set(opponent.id, gameId);
@@ -468,6 +535,10 @@ module.exports = {
                 lastInteraction: Date.now(),
                 accepted: true,
                 interaction,
+                messageId: interaction.message.id,
+                channelId: interaction.channelId,
+                bot,
+                t,
                 lastInfo: { attachmentName: attachName },
                 colors,
                 playerStreaks: { [PLAYER_1]: playerStreak, [PLAYER_2]: 0 }
@@ -510,6 +581,11 @@ module.exports = {
         const game = activeGames.get(gameId);
         if (!game) {
             return interaction.reply({ content: `${e.pixel_cross} ${t('common:games.game_expired')}`, flags: MessageFlags.Ephemeral });
+        }
+        if (game.accepted && Date.now() - game.lastInteraction > GAME_TIMEOUT_MS) {
+            await interaction.reply({ content: `${e.pixel_cross} ${t('common:games.game_expired')}`, flags: MessageFlags.Ephemeral });
+            await expireGame(bot, gameId, game);
+            return;
         }
 
         if (action === 'accept') {
@@ -620,6 +696,7 @@ module.exports = {
                 return interaction.reply({ content: t('commands:connect4.col_full'), flags: MessageFlags.Ephemeral });
             }
 
+            game.lastInteraction = Date.now();
             const row = connect4AI.dropPiece(game.board, col, playerPiece);
             const playerStreak = game.playerStreaks?.[playerPiece] || 0;
             const lastMove = { col, row, player: playerPiece, streak: playerStreak };
