@@ -147,7 +147,6 @@ function buildCreditsContainer(bot, interaction, t) {
 
     const contributors = [
         { name: "@yartz._.", roles: [`${t('commands:credits.tester')} & ${t('commands:credits.translator')} 🇵🇱`] },
-        { name: "@legendphoenix66", roles: [t('commands:credits.tester')] },
         { name: "@megumin4808", roles: [`${t('commands:credits.translator')} 🇩🇪`] },
         { name: "@hatbax", roles: [`${t('commands:credits.translator')} 🇲🇽`] }
     ];
@@ -167,7 +166,7 @@ function buildCreditsContainer(bot, interaction, t) {
     container.addSeparatorComponents(new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small).setDivider(true));
 
     container.addTextDisplayComponents(
-        new TextDisplayBuilder().setContent(`-# Waterfall - [DevSiege Studios](https://github.com/DevSeige-Studios)`)
+        new TextDisplayBuilder().setContent(`-# Waterfall - [DevSeige Studios](https://github.com/DevSeige-Studios)`)
     );
 
     return container;
