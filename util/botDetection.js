@@ -1,10 +1,17 @@
-const { GlobalUserInfractions, BotDetectionSettings, NewUserTracking, ActiveUserStatus } = require("../schemas/botDetection.js");
+const { GlobalUserInfractions, BotDetectionSettings, NewUserTracking, ActiveUserStatus, BotDetectionMessageHistory } = require("../schemas/botDetection.js");
+const { PermissionsBitField } = require("discord.js");
 const { Server } = require("../schemas/servers.js");
 const logger = require("../logger.js");
 const TWO_WEEKS_MS = 14 * 24 * 60 * 60 * 1000;
 const ACTIVE_CACHE_TTL = 10 * 60 * 1000;
 const MESSAGE_UPDATE_THROTTLE = 60 * 60 * 1000;
 const ACTIVE_CONFIDENCE_THRESHOLD = 46;
+const DETECTION_POLICIES = {
+    low: { inactivityMs: Infinity, greetingDelayMs: 0 },
+    optimal: { inactivityMs: Infinity, greetingDelayMs: 20 * 1000 },
+    high: { inactivityMs: 7 * 24 * 60 * 60 * 1000, greetingDelayMs: 15 * 1000 },
+    aggressive: { inactivityMs: 3 * 24 * 60 * 60 * 1000, greetingDelayMs: 13 * 1000 }
+};
 
 const SUSPICIOUS_PATTERNS = [
     /^[a-z]{2,4}\d{4,}$/i,
@@ -58,11 +65,85 @@ const SUSPICIOUS_URL_PATTERNS = [
     /\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}/,
 ];
 
+const SUSPICIOUS_FIRST_MESSAGE_TEXT_PATTERNS = [
+    /free\s+(?:nitro|gift|skins?)/i,
+    /claim.{0,30}(?:reward|gift|nitro|airdrop)/i,
+    /verify.{0,30}(?:account|wallet|nitro|gift)/i,
+    /steam\s+gift/i,
+    /crypto\s+giveaway/i,
+    /airdrop/i,
+    /connect\s+your\s+wallet/i,
+    /seed\s+phrase/i
+];
+
 const linkSpamTracker = new Map();
 const firstMessageTracker = new Map();
 const settingsCache = new Map();
 const activeUserCache = new Map();
 const lastMessageUpdateTracker = new Map();
+const pendingGreetingChecks = new Map();
+
+function isExemptFromDetection(member) {
+    const permissions = member?.permissions;
+    if (!permissions) return false;
+    return [
+        PermissionsBitField.Flags.ModerateMembers,
+        PermissionsBitField.Flags.ManageMessages,
+        PermissionsBitField.Flags.ManageGuild,
+        PermissionsBitField.Flags.KickMembers,
+        PermissionsBitField.Flags.BanMembers,
+        PermissionsBitField.Flags.Administrator
+    ].some(permission => permissions.has(permission));
+}
+
+function getDetectionPolicy(settings) {
+    const level = Object.hasOwn(DETECTION_POLICIES, settings?.detectionLevel) ? settings.detectionLevel : 'low';
+    return { level, ...DETECTION_POLICIES[level] };
+}
+
+async function recordMemberMessage(serverID, userID, { memberJoinedAt, detectionLevelStartedAt } = {}) {
+    const now = new Date();
+    const trackingStartedAt = detectionLevelStartedAt ? new Date(detectionLevelStartedAt) : null;
+    const memberJoinDate = memberJoinedAt ? new Date(memberJoinedAt) : null;
+    const countsAsFirstMessage = Boolean(trackingStartedAt && memberJoinDate && memberJoinDate >= trackingStartedAt);
+    const baselineMessageAt = trackingStartedAt && !countsAsFirstMessage ? trackingStartedAt : null;
+    try {
+        const existing = await BotDetectionMessageHistory.findOne({ serverID, userID }).lean();
+        if (!existing) {
+            try {
+                const created = await BotDetectionMessageHistory.create({
+                    serverID,
+                    userID,
+                    firstMessageAt: countsAsFirstMessage ? now : (trackingStartedAt || now),
+                    lastMessageAt: now,
+                    messageCount: 1
+                });
+                return {
+                    isFirstMessage: countsAsFirstMessage,
+                    previousMessageAt: baselineMessageAt,
+                    messageCount: created.messageCount
+                };
+            } catch (error) {
+                if (error.code !== 11000) throw error;
+            }
+        }
+
+        const previous = existing || await BotDetectionMessageHistory.findOne({ serverID, userID }).lean();
+        if (!previous) return null;
+        await BotDetectionMessageHistory.updateOne(
+            { serverID, userID },
+            { $set: { lastMessageAt: now }, $inc: { messageCount: 1 } }
+        );
+        return {
+            isFirstMessage: false,
+            previousMessageAt: previous.lastMessageAt,
+            messageCount: (previous.messageCount || 0) + 1
+        };
+    } catch (error) {
+        logger.error(`[BotDetection] Error recording member message history for ${userID}:`, error);
+        return null;
+    }
+}
 
 async function getSettings(serverID) {
     const cached = settingsCache.get(serverID);
@@ -625,6 +706,216 @@ function analyzeFirstMessage(message) {
     return { confidence: Math.min(confidence, 50), reasons, isFirstMessageSuspicious: confidence > 0, hasSuspiciousLinks, attachmentCount, linkCount: links.length };
 }
 
+function analyzeAdaptiveFirstMessage(message) {
+    const links = extractLinks(message.content || '');
+    const imageAttachments = [...(message.attachments?.values() || [])].filter(attachment =>
+        attachment.contentType?.startsWith('image/') || /\.(?:png|jpe?g|gif|webp|bmp)$/i.test(attachment.name || '')
+    );
+    const hasReply = Boolean(message.reference?.messageId);
+    const textWithoutLinks = (message.content || '')
+        .replace(/https?:\/\/[^\s<>"']+/gi, '')
+        .replace(/<@!?\d+>|<@&\d+>/g, '')
+        .trim();
+    const hasFlaggedKeywords = SUSPICIOUS_FIRST_MESSAGE_TEXT_PATTERNS.some(pattern => pattern.test(message.content || ''));
+    const itemCount = links.length + imageAttachments.length;
+    const hasLinkImageOrReply = itemCount > 0 || hasReply;
+    const hasMultipleLinksOrImages = itemCount >= 2;
+
+    if (!hasLinkImageOrReply || (!hasMultipleLinksOrImages && textWithoutLinks && !hasFlaggedKeywords)) {
+        return { suspicious: false, confidence: 0, reasons: [] };
+    }
+
+    let confidence = 0;
+    const reasons = [];
+    if (hasMultipleLinksOrImages) {
+        confidence += 20;
+        reasons.push('first_message_multiple_links_or_images');
+    }
+    if (!textWithoutLinks && hasLinkImageOrReply) {
+        confidence += 15;
+        reasons.push('first_message_link_image_or_reply_without_text');
+    }
+    if (hasFlaggedKeywords) {
+        confidence += 25;
+        reasons.push('first_message_spam_scam_keywords');
+    }
+    if (hasReply && !textWithoutLinks) {
+        reasons.push('first_message_reply_without_context');
+    }
+
+    return {
+        suspicious: true,
+        confidence: Math.min(confidence, 50),
+        reasons,
+        linkCount: links.length,
+        imageCount: imageAttachments.length
+    };
+}
+
+function isEligibleLevelFirstMessage(settings, history, now = Date.now()) {
+    const policy = getDetectionPolicy(settings);
+    if (policy.level === 'low') return false;
+    if (history?.isFirstMessage) return true;
+    if (!Number.isFinite(policy.inactivityMs) || !history?.previousMessageAt) return false;
+    return now - new Date(history.previousMessageAt).getTime() >= policy.inactivityMs;
+}
+
+function cancelPendingGreetingForDifferentMessage(message) {
+    const key = `${message.guild.id}:${message.author.id}`;
+    const pending = pendingGreetingChecks.get(key);
+    if (!pending || pending.messageID === message.id) return;
+    if (message.content === pending.content && message.attachments.size === 0 && !message.reference && message.embeds.length === 0) return;
+    clearTimeout(pending.timer);
+    pendingGreetingChecks.delete(key);
+    logger.debug(`[BotDetection] Cancelled delayed greeting check for ${message.author.id} after a different follow-up message`);
+}
+
+async function applyFirstMessageConfidence(message, member, settings, signal, level) {
+    const baseResult = calculateConfidence(member, settings);
+    const globalResult = await addGlobalInfractionFactor(member.user.id, baseResult.confidence);
+    const confidence = Math.min(globalResult.confidence + signal.confidence, 100);
+    const reasons = [...baseResult.reasons, ...signal.reasons, `detection_level_${level}`];
+    if (globalResult.globalCount > 0) reasons.push(`global_infractions_${globalResult.globalCount}`);
+
+    await BotDetectionMessageHistory.updateOne(
+        { serverID: message.guild.id, userID: message.author.id },
+        {
+            $set: { suspectedBot: true, lastFlaggedAt: new Date() },
+            $addToSet: { suspectedReasons: { $each: signal.reasons } }
+        }
+    ).catch(error => logger.error(`[BotDetection] Failed to persist first-message flag for ${member.user.id}:`, error));
+
+    await message.delete().catch(error => {
+        logger.debug(`[BotDetection] Could not delete suspicious first message ${message.id}: ${error.message}`);
+    });
+
+    const action = getActionFromConfidence(confidence, settings);
+    const modLog = require('../util/modLog.js');
+    const serverData = await Server.findOne({ serverID: message.guild.id }).lean();
+    if (settings.logAlerts) {
+        await modLog.logEvent(message.client, message.guild.id, 'botDetectionAlert', {
+            member,
+            confidence,
+            reasons,
+            globalInfractions: globalResult.globalCount,
+            riskLevel: getRiskLevel(globalResult.globalCount)
+        });
+    }
+
+    if (action.action === 'kick' && settings.allowKick) {
+        try {
+            await member.kick(`[Bot Detection] First-message signal (${confidence}%): ${signal.reasons.join(', ')}`);
+            if (settings.logAlerts) {
+                await modLog.logEvent(message.client, message.guild.id, 'botDetectionKick', { member, confidence, reasons });
+            }
+            await trackGlobalInfraction(member.user.id, message.guild.id, serverData, message.guild);
+        } catch (error) {
+            logger.debug(`[BotDetection] Failed first-message kick for ${member.user.id}: ${error.message}`);
+        }
+    } else if (action.action === 'timeout' && settings.allowTimeout && action.duration > 0) {
+        try {
+            await member.timeout(action.duration, `[Bot Detection] First-message signal (${confidence}%): ${signal.reasons.join(', ')}`);
+            if (settings.logAlerts) {
+                await modLog.logEvent(message.client, message.guild.id, 'botDetectionTimeout', {
+                    member,
+                    confidence,
+                    duration: action.duration,
+                    reasons
+                });
+            }
+            await trackGlobalInfraction(member.user.id, message.guild.id, serverData, message.guild);
+        } catch (error) {
+            logger.debug(`[BotDetection] Failed first-message timeout for ${member.user.id}: ${error.message}`);
+        }
+    }
+
+    logger.info(`[BotDetection] Flagged first message from ${member.user.id} at ${confidence}% in ${message.guild.id}: ${signal.reasons.join(', ')}`);
+}
+
+function scheduleDelayedGreetingCheck(message, settings, level) {
+    const key = `${message.guild.id}:${message.author.id}`;
+    if (pendingGreetingChecks.has(key)) return;
+    const policy = getDetectionPolicy(settings);
+    const pending = { messageID: message.id, content: message.content, timer: null };
+    pending.timer = setTimeout(async () => {
+        if (pendingGreetingChecks.get(key) !== pending) return;
+        pendingGreetingChecks.delete(key);
+        try {
+            await message.delete();
+        } catch (error) {
+            logger.debug(`[BotDetection] Could not delete isolated greeting ${message.id}: ${error.message}`);
+        }
+
+        const member = message.member || await message.guild.members.fetch(message.author.id).catch(() => null);
+        if (!member) return;
+        const signal = { confidence: 20, reasons: ['first_message_isolated_greeting'] };
+        const baseResult = calculateConfidence(member, settings);
+        const globalResult = await addGlobalInfractionFactor(member.user.id, baseResult.confidence);
+        const confidence = Math.min(globalResult.confidence + signal.confidence, 100);
+        const reasons = [...baseResult.reasons, ...signal.reasons, `detection_level_${level}`];
+        const modLog = require('../util/modLog.js');
+        await BotDetectionMessageHistory.updateOne(
+            { serverID: message.guild.id, userID: message.author.id },
+            {
+                $set: { suspectedBot: true, lastFlaggedAt: new Date() },
+                $addToSet: { suspectedReasons: { $each: reasons } }
+            }
+        ).catch(error => logger.error(`[BotDetection] Failed to persist greeting flag for ${member.user.id}:`, error));
+        let duration = 0;
+        if (settings.allowTimeout) {
+            duration = 60 * 1000;
+            await member.timeout(duration, `[Bot Detection] First-ever isolated greeting (${level})`).catch(error => {
+                logger.debug(`[BotDetection] Failed isolated-greeting timeout for ${member.user.id}: ${error.message}`);
+                duration = 0;
+            });
+        }
+
+        if (settings.logAlerts) {
+            await modLog.logEvent(message.client, message.guild.id, 'botDetectionAlert', {
+                member,
+                confidence,
+                reasons,
+                globalInfractions: globalResult.globalCount,
+                riskLevel: getRiskLevel(globalResult.globalCount)
+            });
+            if (duration > 0) {
+                await modLog.logEvent(message.client, message.guild.id, 'botDetectionTimeout', {
+                    member,
+                    confidence,
+                    duration,
+                    reasons
+                });
+            }
+        }
+        if (duration > 0) {
+            const serverData = await Server.findOne({ serverID: message.guild.id }).lean();
+            await trackGlobalInfraction(member.user.id, message.guild.id, serverData, message.guild);
+        }
+        logger.info(`[BotDetection] Flagged isolated first-message greeting from ${member.user.id} in ${message.guild.id} at ${level} level`);
+    }, policy.greetingDelayMs);
+    pendingGreetingChecks.set(key, pending);
+    logger.debug(`[BotDetection] Waiting ${policy.greetingDelayMs}ms before checking first-message greeting from ${message.author.id} at ${level} level`);
+}
+
+async function handleAdaptiveFirstMessage(message, settings, history) {
+    const policy = getDetectionPolicy(settings);
+    if (policy.level === 'low' || settings.checks?.firstMessageAnalysis === false) return false;
+    if (!isEligibleLevelFirstMessage(settings, history)) return false;
+
+    const exactGreeting = message.content === 'Hey' || message.content === 'hey';
+    if (exactGreeting && !message.reference && message.attachments.size === 0) {
+        scheduleDelayedGreetingCheck(message, settings, policy.level);
+        return false;
+    }
+
+    const signal = analyzeAdaptiveFirstMessage(message);
+    if (!signal.suspicious) return false;
+    const member = message.member || await message.guild.members.fetch(message.author.id).catch(() => null);
+    if (!member) return false;
+    await applyFirstMessageConfidence(message, member, settings, signal, policy.level);
+    return true;
+}
+
 function trackLinkMessage(serverID, userID, channelID, messageID, links, isLinkOnly) {
     const key = `${serverID}:${userID}`;
     const now = Date.now();
@@ -916,6 +1207,13 @@ async function resetInactiveUser(serverID, userID) {
 }
 //
 module.exports = {
+    isExemptFromDetection,
+    getDetectionPolicy,
+    isEligibleLevelFirstMessage,
+    analyzeAdaptiveFirstMessage,
+    recordMemberMessage,
+    cancelPendingGreetingForDifferentMessage,
+    handleAdaptiveFirstMessage,
     getSettings,
     saveSettings,
     calculateConfidence,

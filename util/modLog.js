@@ -209,6 +209,7 @@ const QUEUE_CONFIG = {
 };
 
 const logQueues = new Map();
+const messageDeleteLogWaiters = new Map();
 
 const banProcessedCache = new Map();
 
@@ -955,6 +956,9 @@ async function sendBatchedLog(entry) {
             else if (data.role) line = `• ${data.role.name}`;
             else if (data.channel) line = `• ${formatChannel(data.channel, guildId)}`;
             else if (data.message?.author) line = `• ${formatMentionUser(data.message.author, false)}`;
+            if ((eventType === 'memberBan' || eventType === 'memberKick') && data.warnCount > 0) {
+                line += ` — ${t('modlog:warn_count')}: ${data.warnCount}`;
+            }
 
             if (currentLength + line.length + 50 > MAX_DESC_LENGTH) {
                 summaryLines.push(`**+ ${batchData.length - itemsShown} others...**`);
@@ -985,11 +989,14 @@ async function sendBatchedLog(entry) {
         }
     }
 
-    await webhookClient.send({
+    const sentMessage = await webhookClient.send({
         embeds: [embed],
         username: 'Waterfall',
         avatarURL: getServerAvatarURL(bot, bot.guilds.cache.get(guildId))
     });
+    if (eventType === 'messageDelete') {
+        resolveMessageDeleteLogWaiters(guildId, batchData, sentMessage);
+    }
 }
 
 async function sendIndividualLog(entry) {
@@ -1001,12 +1008,15 @@ async function sendIndividualLog(entry) {
     }
 
     try {
-        await webhookClient.send({
+        const sentMessage = await webhookClient.send({
             embeds: embedsToSend,
             files: filesToSend || [],
             username: 'Waterfall',
             avatarURL: getServerAvatarURL(bot, bot.guilds.cache.get(guildId))
         });
+        if (eventType === 'messageDelete') {
+            resolveMessageDeleteLogWaiters(guildId, [entry.data], sentMessage);
+        }
 
         if (settings.debug === 'true' || settings.debug === true) {
             logger.debug(`[ModLog] SUCCESS sent ${eventType} for message ${entry.data?.message?.id}`);
@@ -1856,7 +1866,11 @@ function buildMemberLeaveEmbed(data, bot, t) {
         .setFooter({ text: "Waterfall", iconURL: bot.user.displayAvatarURL() })
         .setTimestamp();
 
-    embed.addFields({ name: t('modlog:user'), value: formatUser(targetUser), inline: true });
+    embed.addFields({
+        name: t('modlog:user'),
+        value: `<@${targetUser.id}> (${targetUser.username || targetUser.id})`,
+        inline: true
+    });
 
     if (member?.joinedTimestamp) {
         embed.addFields({ name: t('modlog:joined'), value: `<t:${Math.floor(member.joinedTimestamp / 1000)}:R>`, inline: true });
@@ -1886,7 +1900,7 @@ function buildMemberLeaveEmbed(data, bot, t) {
 }
 
 function buildMemberBanEmbed(data, bot, t) {
-    const { user, reason, moderator, member } = data;
+    const { user, reason, moderator, member, warnCount } = data;
 
     const embed = new EmbedBuilder()
         .setColor(0xFF4757)
@@ -1903,6 +1917,10 @@ function buildMemberBanEmbed(data, bot, t) {
 
     if (moderator) {
         embed.addFields({ name: t('modlog:banned_by'), value: formatUser(moderator), inline: true });
+    }
+
+    if (warnCount > 0) {
+        embed.addFields({ name: t('modlog:warn_count'), value: `${warnCount}`, inline: true });
     }
 
     if (reason) {
@@ -2032,7 +2050,7 @@ async function buildBulkMessageDeleteEmbed(data, bot, t) {
 }
 
 function buildMemberKickEmbed(data, bot, t) {
-    const { user, member, reason, moderator } = data;
+    const { user, member, reason, moderator, warnCount } = data;
 
     const embed = new EmbedBuilder()
         .setColor(0xFFA502)
@@ -2045,6 +2063,10 @@ function buildMemberKickEmbed(data, bot, t) {
 
     if (moderator) {
         embed.addFields({ name: t('modlog:kicked_by'), value: formatUser(moderator), inline: true });
+    }
+
+    if (warnCount > 0) {
+        embed.addFields({ name: t('modlog:warn_count'), value: `${warnCount}`, inline: true });
     }
 
     if (member?.joinedTimestamp) {
@@ -2349,7 +2371,7 @@ function buildInviteDeleteEmbed(data, t) {
 }
 
 function buildMemberWarnEmbed(data, bot, t) {
-    const { member, reason, moderator, warnCount, actionTaken, warnId } = data;
+    const { member, reason, moderator, warnCount, actionTaken, warnId, messageContextUrl } = data;
 
     const embed = new EmbedBuilder()
         .setColor(0xFFC312)
@@ -2376,6 +2398,13 @@ function buildMemberWarnEmbed(data, bot, t) {
         embed.addFields({ name: t('modlog:reason'), value: reason });
     }
 
+    if (messageContextUrl) {
+        embed.addFields({
+            name: t('modlog:message_context') || 'Message Context',
+            value: `[Open related message or deletion log](${messageContextUrl})`
+        });
+    }
+
     if (actionTaken) {
         embed.addFields({
             name: t('modlog:action_triggered'),
@@ -2384,6 +2413,56 @@ function buildMemberWarnEmbed(data, bot, t) {
     }
 
     return embed;
+}
+
+function waitForMessageDeleteLog(guildId, messageId, timeout = 30000) {
+    const key = `${guildId}:${messageId}`;
+    let waiter;
+    let timer;
+    let settled = false;
+
+    const promise = new Promise(resolve => {
+        const finish = url => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            const waiters = messageDeleteLogWaiters.get(key);
+            if (waiters) {
+                const index = waiters.indexOf(waiter);
+                if (index !== -1) waiters.splice(index, 1);
+                if (waiters.length === 0) messageDeleteLogWaiters.delete(key);
+            }
+            resolve(url);
+        };
+
+        waiter = { finish };
+        const waiters = messageDeleteLogWaiters.get(key) || [];
+        waiters.push(waiter);
+        messageDeleteLogWaiters.set(key, waiters);
+        timer = setTimeout(() => finish(null), timeout);
+    });
+
+    return {
+        promise,
+        cancel: () => waiter.finish(null)
+    };
+}
+
+function resolveMessageDeleteLogWaiters(guildId, deletedMessages, sentMessage) {
+    const channelId = sentMessage?.channel_id || sentMessage?.channelId;
+    if (!sentMessage?.id || !channelId) return;
+
+    const url = `https://discord.com/channels/${guildId}/${channelId}/${sentMessage.id}`;
+    for (const data of deletedMessages || []) {
+        const messageId = data.message?.id;
+        if (!messageId) continue;
+
+        const key = `${guildId}:${messageId}`;
+        const waiters = messageDeleteLogWaiters.get(key);
+        if (waiters) {
+            for (const waiter of [...waiters]) waiter.finish(url);
+        }
+    }
 }
 
 function buildMemberWarnRemoveEmbed(data, bot, t) {
@@ -3276,7 +3355,8 @@ function buildGuildLocaleUpdateEmbed(data, bot, t) {
 //
 module.exports = {
     logAction,
-    logEvent
+    logEvent,
+    waitForMessageDeleteLog
 };
 
 

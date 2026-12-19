@@ -368,7 +368,10 @@ async function handleSelectMenuInteraction(bot, interaction, settings, logger) {
 
 
 async function handleModalInteraction(bot, interaction, settings, logger, t) {
-    if (interaction.customId.startsWith('warn_modal_')) {
+    if (interaction.customId.startsWith('warn_message_modal_')) {
+        const warnMessage = require('../contextCommands/warnMessage.js');
+        await warnMessage.handleModal(bot, interaction, t, logger);
+    } else if (interaction.customId.startsWith('warn_modal_')) {
         const warnUser = require('../contextCommands/warnUser.js');
         await warnUser.handleModal(bot, interaction, t, logger);
     } else if (interaction.customId.startsWith('report_msg_modal_')) {

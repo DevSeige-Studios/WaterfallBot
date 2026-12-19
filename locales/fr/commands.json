@@ -1390,7 +1390,7 @@
         "error_self": "You cannot report your own message.",
         "error_bot": "You cannot report my own messages.",
         "error_other_bot": "You cannot report bot messages.",
-        "error_cooldown": "You have already reported this message recently. Please wait before reporting it again.",
+        "error_cooldown": "This message has already been submitted for moderator review.",
         "error_confirm_required": "You must check the **Confirm Valid Report** box to submit a report.",
         "error_message_not_found": "The reported message could not be found (it may have already been deleted).",
         "submitted_title": "Report Submitted",

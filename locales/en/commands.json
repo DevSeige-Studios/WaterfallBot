@@ -830,7 +830,7 @@
         "option_prompt_name": "prompt",
         "option_prompt_description": "Your question or prompt for Gemini AI",
         "gemini_thinking": "Gemini is thinking...",
-        "thinking_detail": "it make take a few moments depending on the model being used for your prompt.",
+        "thinking_detail": "it may take a few moments depending on the model being used for your prompt.",
         "no_response": "No response.",
         "generated_image": "Here is your generated image:",
         "prompt_label": "Prompt: {{prompt}}",
@@ -857,6 +857,9 @@
     },
     "warnUser": {
         "name": "Warn User"
+    },
+    "warnMessage": {
+        "name": "Warn Message"
     },
     "rps": {
         "name": "rps",
@@ -1390,7 +1393,7 @@
         "error_self": "You cannot report your own message.",
         "error_bot": "You cannot report my own messages.",
         "error_other_bot": "You cannot report bot messages.",
-        "error_cooldown": "You have already reported this message recently. Please wait before reporting it again.",
+        "error_cooldown": "This message has already been submitted for moderator review.",
         "error_confirm_required": "You must check the **Confirm Valid Report** box to submit a report.",
         "error_message_not_found": "The reported message could not be found (it may have already been deleted).",
         "submitted_title": "Report Submitted",

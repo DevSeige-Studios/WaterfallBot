@@ -28,6 +28,7 @@ const serverStatsSchema = mongoose.Schema({
         messages: Number,
         voiceMinutes: Number,
         memberCount: Number,
+        newMembers: Number,
     }],
     exportConfig: {
         channelId: { type: String, default: null },
@@ -45,6 +46,10 @@ const serverStatsSchema = mongoose.Schema({
         inviteCode: String,
         inviterId: String,
         joinedAt: Date
+    }],
+    dailyMemberJoins: [{
+        date: Date,
+        count: { type: Number, default: 0 }
     }],
     totalMessages: { type: Number, default: 0 },
     pendingDeletion: { type: Date, default: null }
@@ -65,7 +70,8 @@ serverStatsSchema.statics.cleanupOldData = async function (guildId) {
                 messageStats: { date: { $lt: thirtyDaysAgo } },
                 vcSessions: { joinTime: { $lt: thirtyDaysAgo } },
                 memberJoins: { joinedAt: { $lt: thirtyDaysAgo } },
-                dailySnapshots: { date: { $lt: sixtyDaysAgo } }
+                dailySnapshots: { date: { $lt: sixtyDaysAgo } },
+                dailyMemberJoins: { date: { $lt: sixtyDaysAgo } }
             }
         }
     );
@@ -192,6 +198,28 @@ serverStatsSchema.statics.trackInviteUse = async function (guildId, code, invite
         { guildId, 'invites.code': code },
         { $inc: { 'invites.$.uses': 1 } }
     );
+};
+
+serverStatsSchema.statics.trackMemberJoin = async function (guildId, joinedAt = new Date()) {
+    const date = new Date(Date.UTC(
+        joinedAt.getUTCFullYear(),
+        joinedAt.getUTCMonth(),
+        joinedAt.getUTCDate()
+    ));
+
+    await this.updateOne({ guildId }, { $setOnInsert: { guildId } }, { upsert: true });
+
+    const result = await this.updateOne(
+        { guildId, dailyMemberJoins: { $elemMatch: { date } } },
+        { $inc: { 'dailyMemberJoins.$.count': 1 } }
+    );
+
+    if (result.matchedCount === 0) {
+        await this.updateOne(
+            { guildId },
+            { $push: { dailyMemberJoins: { date, count: 1 } } }
+        );
+    }
 };
 //
 module.exports = {

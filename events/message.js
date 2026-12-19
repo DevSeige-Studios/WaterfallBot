@@ -48,8 +48,31 @@ async function trackBotDetection(message) {
     if (!message.guild || message.author.bot) return;
 
     try {
+        const member = message.member || await message.guild.members.fetch(message.author.id).catch(() => null);
+        if (!member) return;
+        botDetection.cancelPendingGreetingForDifferentMessage(message);
+        if (botDetection.isExemptFromDetection(member)) return;
+
         const settings = await botDetection.getSettings(message.guild.id);
         if (!settings?.enabled) return;
+
+        const history = await botDetection.recordMemberMessage(message.guild.id, message.author.id, {
+            memberJoinedAt: member.joinedTimestamp,
+            detectionLevelStartedAt: settings.detectionLevelStartedAt
+        });
+        if (history && await botDetection.handleAdaptiveFirstMessage(message, settings, history)) {
+            const links = message.content.match(/https?:\/\/[^\s]+/gi) || [];
+            await botDetection.updateTracking(message.guild.id, message.author.id, {
+                channelID: message.channel.id,
+                linksCount: links.length,
+                mentionCount: message.mentions.users.size + message.mentions.roles.size,
+                contentHash: message.content.length > 20 ? message.content.substring(0, 50).toLowerCase().replace(/\s/g, '') : null,
+                hasAttachments: message.attachments.size > 0,
+                attachmentCount: message.attachments.size,
+                hasSuspiciousLinks: links.some(link => botDetection.isSuspiciousLink(link))
+            });
+            return;
+        }
 
         const activeStatus = await botDetection.checkActiveUserBypass(message.guild.id, message.author.id);
 
@@ -62,8 +85,7 @@ async function trackBotDetection(message) {
             await botDetection.resetInactiveUser(message.guild.id, message.author.id);
         }
 
-        const member = message.member || await message.guild.members.fetch(message.author.id).catch(() => null);
-        if (member && (Date.now() - member.joinedTimestamp) < 2 * 60 * 60 * 1000) {
+        if ((Date.now() - member.joinedTimestamp) < 2 * 60 * 60 * 1000) {
             const spamCheck = await botDetection.checkCrossChannelLinkSpam(message, settings);
 
             if (spamCheck.isSpam) {

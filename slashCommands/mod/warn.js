@@ -23,6 +23,13 @@ function formatDuration(ms) {
 }
 
 const WARN_REASON_PRESET_KEYS = Array.from({ length: 23 }, (_, index) => `reason_preset_${index + 1}`);
+
+function getWarnReasonPresets(t) {
+    return WARN_REASON_PRESET_KEYS.map((key, index) => ({
+        key: `preset_${index + 1}`,
+        label: t(`commands:warn.${key}`)
+    }));
+}
 //
 module.exports = {
     data: new SlashCommandBuilder()
@@ -191,7 +198,7 @@ module.exports = {
             await i18n.loadLanguages(language).catch(() => {});
             const tS = i18n.getFixedT(language);
             const query = (focusedOption.value || '').toLowerCase().trim();
-            const presets = WARN_REASON_PRESET_KEYS.map(key => tS(`commands:warn.${key}`));
+            const presets = getWarnReasonPresets(tS).map(preset => preset.label);
             const matches = presets.filter(preset => preset.toLowerCase().includes(query));
 
             const choices = [];
@@ -260,6 +267,7 @@ module.exports = {
         }
     },
     processWarning,
+    getWarnReasonPresets,
     handleRemoveWarn,
     help: {
         name: "warn",
@@ -302,11 +310,15 @@ async function handleAddWarn(bot, interaction, t, logger) {
     await processWarning(bot, interaction, user, reason, t, logger);
 }
 
-async function processWarning(bot, interaction, user, reason, t, logger) {
-    await interaction.reply({
-        content: `${e.loading} ${t("common:loading")}`,
-        flags: MessageFlags.Ephemeral
-    });
+async function processWarning(bot, interaction, user, reason, t, logger, context = null) {
+    if (interaction.deferred || interaction.replied) {
+        await interaction.editReply({ content: `${e.loading} ${t("common:loading")}` });
+    } else {
+        await interaction.reply({
+            content: `${e.loading} ${t("common:loading")}`,
+            flags: MessageFlags.Ephemeral
+        });
+    }
 
     const member = await interaction.guild.members.fetch(user.id).catch(() => null);
     const warnId = crypto.randomBytes(4).toString('hex');
@@ -525,13 +537,29 @@ async function processWarning(bot, interaction, user, reason, t, logger) {
         // DM failed, ping in channel innstead
     }
 
+    let messageContextUrl = context?.messageContextUrl ?? null;
+    let messageDeletionFailed = false;
+    if (context?.beforeLog) {
+        try {
+            const contextResult = await context.beforeLog();
+            if (contextResult && Object.hasOwn(contextResult, 'messageContextUrl')) {
+                messageContextUrl = contextResult.messageContextUrl;
+            }
+            messageDeletionFailed = contextResult?.deletionFailed === true;
+        } catch (error) {
+            logger.error(`Failed to process message context for warning ${warnId}:`, error);
+            messageDeletionFailed = true;
+        }
+    }
+
     await modLog.logEvent(bot, interaction.guildId, 'memberWarn', {
         member: member || { user: user, id: user.id },
         reason: reason,
         moderator: interaction.user,
         warnCount: warnCount,
         actionTaken: actionTaken,
-        warnId: warnId
+        warnId: warnId,
+        messageContextUrl: messageContextUrl
     });
 
     const container = new ContainerBuilder()
@@ -550,6 +578,12 @@ async function processWarning(bot, interaction, user, reason, t, logger) {
         .addTextDisplayComponents(
             new TextDisplayBuilder().setContent(t('commands:warn.warn_count', { count: warnCount, threshold: 7 }))
         );
+
+    if (messageDeletionFailed) {
+        container.addTextDisplayComponents(
+            new TextDisplayBuilder().setContent(`${e.pixel_cross} The warning was issued, but the selected message couldn't be deleted.`)
+        );
+    }
 
     if (actionTaken) {
         let actionText = '';

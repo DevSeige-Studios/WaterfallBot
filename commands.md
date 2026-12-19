@@ -1,14 +1,14 @@
 # Waterfall Commands
 
-*Last updated: Mon, 30 Nov 2026 18:30:13 GMT*
+*Last updated: Mon, 30 Nov 2026 20:31:08 GMT*
 
 ## Commands
 
-- 🤖 **Bot** (8)
+- 🤖 **Bot** (7)
 - 💻 **Dev** (14)
 - 🎲 **Games** (4)
 - 🧭 **General** (9)
-- 🛡️ **Moderation** (11)
+- 🛡️ **Moderation** (12)
 - ⚙️ **Utility** (7)
 
 ---
@@ -26,6 +26,12 @@ The profile theme to apply
 ### `/botstats`
 
 Display bot performance metrics.
+
+---
+
+### `/bug-report`
+
+Report a bug or issue on GitHub
 
 ---
 
@@ -48,18 +54,6 @@ Manage your preferences related to the usage of Waterfall
 **Subcommands:**
 
 - `/preferences notifications` - Manage your notification settings
-
----
-
-### `/report`
-
-Report a user or a bot issue/bug
-
----
-
-### `/suggestion`
-
-Suggest Commands or Functions for the Bot
 
 ---
 
@@ -411,6 +405,20 @@ Delete messages in bulk
 **Required Permissions:** ManageMessages
 
 **Bot Permissions:** ManageMessages
+
+---
+
+### `/report-blacklist`
+
+Manage users blacklisted from reporting messages to mods
+
+**Required Permissions:** ModerateMembers
+
+**Subcommands:**
+
+- `/report-blacklist add` - Blacklist a user from reporting messages
+- `/report-blacklist remove` - Remove a user from the report blacklist
+- `/report-blacklist list` - List users currently blacklisted from reporting messages
 
 ---
 

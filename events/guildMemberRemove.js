@@ -2,6 +2,7 @@ const { Events, AuditLogEvent, PermissionFlagsBits } = require('discord.js');
 const modLog = require('../util/modLog.js');
 const logger = require('../logger.js');
 const { settings } = require('../util/settingsModule.js');
+const Warns = require('../schemas/warns.js');
 
 const processedUsers = new Map();
 //
@@ -93,6 +94,19 @@ module.exports = {
                 moderator: moderator,
                 auditLogPermissionsMissing: auditLogPermissionsMissing
             };
+
+            if (logType === 'memberBan' || logType === 'memberKick') {
+                try {
+                    const warningData = await Warns.findOne({
+                        serverID: member.guild.id,
+                        userID: member.id
+                    }).select('warns').lean();
+                    const warnCount = warningData?.warns?.length || 0;
+                    if (warnCount > 0) logData.warnCount = warnCount;
+                } catch (error) {
+                    logger.error(`[MemberRemove] Failed to load warning count for ${member.id}:`, error);
+                }
+            }
 
             if (settings.debug === 'true') {
                 logger.debug(`[MemberRemove] Logging ${logType} for ${member.id} in ${member.guild.id}`);

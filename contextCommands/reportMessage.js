@@ -23,14 +23,16 @@ const e = require("../data/emoji.js");
 const commandMeta = require("../util/i18n.js").getCommandMetadata();
 const { i18n } = require("../util/i18n.js");
 const { Server } = require("../schemas/servers.js");
+const ReportedMessages = require("../schemas/reportedMessages.js");
 const Infractions = require("../schemas/infractions.js");
 const { processWarning } = require("../slashCommands/mod/warn.js");
 const { BLACKLIST_DURATIONS, getActiveReportBlacklist, blacklistReporter } = require("../util/reportBlacklist.js");
 
 const REPORT_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+const REPORT_THRESHOLD = 3;
 const MIN_ACCOUNT_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const MIN_SERVER_TENURE_MS = 15 * 60 * 1000;
-const recentReports = new Map();
+let reportIndexesPromise = null;
 
 function isMemberTimedOut(member) {
     if (!member) return false;
@@ -49,30 +51,181 @@ const CATEGORY_KEYS = [
     { value: "other", key: "cat_other" }
 ];
 //
-function getReportCooldownKey(guildId, reporterId, messageId) {
-    return `${guildId}:${reporterId}:${messageId}`;
+async function isReportUnavailable(guildId, messageId, reporterId) {
+    const report = await ReportedMessages.findOne({ guildId, messageId })
+        .select("reporters blockedUntil expiresAt")
+        .lean();
+    if (!report) return false;
+
+    const now = new Date();
+    if (report.blockedUntil && report.blockedUntil > now) return true;
+    if (report.expiresAt && report.expiresAt <= now) return false;
+    return report.reporters?.some(reporter => reporter.reporterId === reporterId) || false;
 }
 
-function isOnReportCooldown(guildId, reporterId, messageId) {
-    const key = getReportCooldownKey(guildId, reporterId, messageId);
-    const expiresAt = recentReports.get(key);
-    if (!expiresAt) return false;
-    if (Date.now() > expiresAt) {
-        recentReports.delete(key);
-        return false;
+async function ensureReportIndexes() {
+    if (!reportIndexesPromise) {
+        reportIndexesPromise = ReportedMessages.createIndexes();
     }
-    return true;
+
+    try {
+        await reportIndexesPromise;
+    } catch (error) {
+        reportIndexesPromise = null;
+        throw error;
+    }
 }
 
-function setReportCooldown(guildId, reporterId, messageId) {
-    const key = getReportCooldownKey(guildId, reporterId, messageId);
-    recentReports.set(key, Date.now() + REPORT_COOLDOWN_MS);
-    const timer = setTimeout(() => {
-        if (recentReports.get(key) <= Date.now()) {
-            recentReports.delete(key);
+async function reserveMessageReport(guildId, messageId, reporterId) {
+    await ensureReportIndexes();
+
+    const now = new Date();
+    const cooldownUntil = new Date(now.getTime() + REPORT_COOLDOWN_MS);
+    const expiredCycle = {
+        $or: [
+            { expiresAt: { $exists: false } },
+            { expiresAt: { $lte: now } },
+            {
+                expiresAt: { $gt: now },
+                windowStartedAt: { $exists: false }
+            }
+        ]
+    };
+    const availableCycle = {
+        $or: [
+            expiredCycle,
+            {
+                expiresAt: { $gt: now },
+                $or: [{ blockedUntil: { $exists: false } }, { blockedUntil: null }],
+                reporters: { $not: { $elemMatch: { reporterId } } }
+            }
+        ]
+    };
+
+    for (let attempt = 0; attempt < 5; attempt++) {
+        const current = await ReportedMessages.findOne({ guildId, messageId })
+            .select("reporters blockedUntil expiresAt windowStartedAt")
+            .lean();
+        if (current) {
+            if (current.blockedUntil && current.blockedUntil > now) return null;
+            if (
+                current.expiresAt > now &&
+                current.windowStartedAt &&
+                current.reporters?.some(reporter => reporter.reporterId === reporterId)
+            ) {
+                return null;
+            }
         }
-    }, REPORT_COOLDOWN_MS + 1000);
-    if (typeof timer.unref === "function") timer.unref();
+
+        try {
+            // Count distinct reporters and activate the cooldown atomically across shards.
+            return await ReportedMessages.findOneAndUpdate(
+                { guildId, messageId, ...availableCycle },
+                [
+                    {
+                        $set: {
+                            reporters: {
+                                $cond: [
+                                    {
+                                        $or: [
+                                            { $lte: [{ $ifNull: ["$expiresAt", new Date(0)] }, now] },
+                                            { $eq: [{ $type: "$windowStartedAt" }, "missing"] }
+                                        ]
+                                    },
+                                    [{ reporterId, reportedAt: now }],
+                                    {
+                                        $concatArrays: [
+                                            { $ifNull: ["$reporters", []] },
+                                            [{ reporterId, reportedAt: now }]
+                                        ]
+                                    }
+                                ]
+                            },
+                            windowStartedAt: {
+                                $cond: [
+                                    {
+                                        $or: [
+                                            { $lte: [{ $ifNull: ["$expiresAt", new Date(0)] }, now] },
+                                            { $eq: [{ $type: "$windowStartedAt" }, "missing"] }
+                                        ]
+                                    },
+                                    now,
+                                    "$windowStartedAt"
+                                ]
+                            }
+                        }
+                    },
+                    {
+                        $set: {
+                            blockedUntil: {
+                                $cond: [
+                                    { $gte: [{ $size: "$reporters" }, REPORT_THRESHOLD] },
+                                    cooldownUntil,
+                                    "$$REMOVE"
+                                ]
+                            },
+                            expiresAt: {
+                                $cond: [
+                                    { $gte: [{ $size: "$reporters" }, REPORT_THRESHOLD] },
+                                    cooldownUntil,
+                                    { $add: ["$windowStartedAt", REPORT_COOLDOWN_MS] }
+                                ]
+                            }
+                        }
+                    }
+                ],
+                { new: true, upsert: true }
+            );
+        } catch (error) {
+            if (error.code !== 11000) throw error;
+        }
+    }
+
+    throw new Error(`Could not reserve message report for ${guildId}/${messageId} after concurrent updates.`);
+}
+
+async function releaseMessageReport(guildId, messageId, reporterId, reportedAt) {
+    await ReportedMessages.updateOne(
+        { guildId, messageId },
+        [
+            {
+                $set: {
+                    reporters: {
+                        $filter: {
+                            input: { $ifNull: ["$reporters", []] },
+                            as: "report",
+                            cond: {
+                                $not: [{
+                                    $and: [
+                                        { $eq: ["$$report.reporterId", reporterId] },
+                                        { $eq: ["$$report.reportedAt", reportedAt] }
+                                    ]
+                                }]
+                            }
+                        }
+                    }
+                }
+            },
+            {
+                $set: {
+                    blockedUntil: {
+                        $cond: [
+                            { $gte: [{ $size: "$reporters" }, REPORT_THRESHOLD] },
+                            "$blockedUntil",
+                            "$$REMOVE"
+                        ]
+                    },
+                    expiresAt: {
+                        $cond: [
+                            { $gte: [{ $size: "$reporters" }, REPORT_THRESHOLD] },
+                            "$expiresAt",
+                            { $add: ["$windowStartedAt", REPORT_COOLDOWN_MS] }
+                        ]
+                    }
+                }
+            }
+        ]
+    );
 }
 
 async function getReportLogChannel(bot, guild, serverData) {
@@ -268,7 +421,7 @@ module.exports = {
             });
         }
 
-        if (isOnReportCooldown(interaction.guildId, interaction.user.id, targetMessage.id)) {
+        if (await isReportUnavailable(interaction.guildId, targetMessage.id, interaction.user.id)) {
             return interaction.reply({
                 content: `${e.warning} ${t("commands:reportMessage.error_cooldown")}`,
                 flags: MessageFlags.Ephemeral
@@ -389,7 +542,7 @@ module.exports = {
         const channelId = parts[3];
         const messageId = parts[4];
 
-        if (isOnReportCooldown(interaction.guildId, interaction.user.id, messageId)) {
+        if (await isReportUnavailable(interaction.guildId, messageId, interaction.user.id)) {
             return interaction.reply({
                 content: `${e.warning} ${t("commands:reportMessage.error_cooldown")}`,
                 flags: MessageFlags.Ephemeral
@@ -441,13 +594,29 @@ module.exports = {
         const tS = i18n.getFixedT(serverData?.language || "en");
         const alertCard = buildAlertCard(targetMessage, interaction.user, categories, reason, tS);
 
-        await reportLogTarget.channel.send({
-            components: [alertCard],
-            flags: MessageFlags.IsComponentsV2,
-            allowedMentions: { parse: [] }
-        });
+        const reportRecord = await reserveMessageReport(interaction.guildId, targetMessage.id, interaction.user.id);
+        if (!reportRecord) {
+            return interaction.reply({
+                content: `${e.warning} ${t("commands:reportMessage.error_cooldown")}`,
+                flags: MessageFlags.Ephemeral
+            });
+        }
 
-        setReportCooldown(interaction.guildId, interaction.user.id, targetMessage.id);
+        try {
+            await reportLogTarget.channel.send({
+                components: [alertCard],
+                flags: MessageFlags.IsComponentsV2,
+                allowedMentions: { parse: [] }
+            });
+        } catch (error) {
+            await releaseMessageReport(
+                interaction.guildId,
+                targetMessage.id,
+                interaction.user.id,
+                reportRecord.reporters.find(reporter => reporter.reporterId === interaction.user.id)?.reportedAt
+            );
+            throw error;
+        }
 
         const confirmContainer = new ContainerBuilder()
             .setAccentColor(0x22C55E)
