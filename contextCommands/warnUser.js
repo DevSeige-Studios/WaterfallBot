@@ -1,7 +1,71 @@
-const { ContextMenuCommandBuilder, ApplicationCommandType, ModalBuilder, TextInputBuilder, TextInputStyle, ActionRowBuilder, PermissionsBitField, ContainerBuilder, SectionBuilder, TextDisplayBuilder, ThumbnailBuilder, SeparatorBuilder, SeparatorSpacingSize, MessageFlags, LabelBuilder } = require("discord.js");
+const { ContextMenuCommandBuilder, ApplicationCommandType, TextInputBuilder, TextInputStyle, PermissionsBitField, ContainerBuilder, SectionBuilder, TextDisplayBuilder, ThumbnailBuilder, SeparatorBuilder, SeparatorSpacingSize, MessageFlags, LabelBuilder, StringSelectMenuBuilder, StringSelectMenuOptionBuilder, ComponentType } = require("discord.js");
 const e = require("../data/emoji.js");
 const commandMeta = require("../util/i18n.js").getCommandMetadata();
-const { processWarning } = require("../slashCommands/mod/warn.js");
+const { processWarning, getWarnReasonPresets } = require("../slashCommands/mod/warn.js");
+
+function buildWarnModal(customId, title, t, includeDeleteMessage = false) {
+    const presetOptions = getWarnReasonPresets(t);
+    const reasonSelect = new StringSelectMenuBuilder()
+        .setCustomId("reason_preset")
+        .setPlaceholder("Choose a preset or Custom")
+        .setMinValues(1)
+        .setMaxValues(1)
+        .setRequired(true)
+        .addOptions(
+            ...presetOptions.map(preset => new StringSelectMenuOptionBuilder()
+                .setLabel(preset.label.slice(0, 100))
+                .setValue(preset.key)),
+            new StringSelectMenuOptionBuilder()
+                .setLabel("Custom")
+                .setValue("custom")
+        );
+
+    const reasonLabel = new LabelBuilder()
+        .setLabel("Preset reason")
+        .setDescription("Enter a custom reason below to override the selected preset.")
+        .setStringSelectMenuComponent(reasonSelect)
+        .toJSON();
+
+    const reasonInput = new TextInputBuilder()
+        .setCustomId("reason")
+        .setStyle(TextInputStyle.Paragraph)
+        .setPlaceholder("Leave blank to use the selected preset, or enter a custom reason.")
+        .setRequired(false)
+        .setMaxLength(350);
+
+    const reasonInputLabel = new LabelBuilder()
+        .setLabel("Custom reason")
+        .setTextInputComponent(reasonInput)
+        .toJSON();
+
+    const components = [reasonLabel, reasonInputLabel];
+    if (includeDeleteMessage) {
+        components.push({
+            type: ComponentType.Label,
+            label: "Delete message too?",
+            description: "Delete the selected message after issuing the warning.",
+            component: {
+                type: 23,
+                custom_id: "delete_message",
+                default: false
+            }
+        });
+    }
+
+    return {
+        custom_id: customId,
+        title: title.slice(0, 45),
+        components
+    };
+}
+
+function getSubmittedReason(interaction, t) {
+    const customReason = interaction.fields.getTextInputValue("reason").trim();
+    if (customReason) return customReason;
+
+    const selectedPreset = interaction.fields.getStringSelectValues("reason_preset")[0];
+    return getWarnReasonPresets(t).find(preset => preset.key === selectedPreset)?.label || "";
+}
 //
 module.exports = {
     data: new ContextMenuCommandBuilder()
@@ -49,24 +113,10 @@ module.exports = {
             }
         }
 
-        const modal = new ModalBuilder()
-            .setCustomId(`warn_modal_${user.id}`)
-            .setTitle(`Warn ${user.username}`);
-
-        const reasonInput = new TextInputBuilder()
-            .setCustomId('reason')
-            .setStyle(TextInputStyle.Paragraph)
-            .setRequired(true)
-            .setMaxLength(350);
-
-        const label = new LabelBuilder()
-            .setLabel("Reason")
-            .setTextInputComponent(reasonInput);
-
-        modal.addLabelComponents(label);
-
-        await interaction.showModal(modal);
+        await interaction.showModal(buildWarnModal(`warn_modal_${user.id}`, `Warn ${user.username}`, t));
     },
+    buildWarnModal,
+    getSubmittedReason,
     async handleModal(bot, interaction, t, logger) {
         if (!interaction.memberPermissions.has(PermissionsBitField.Flags.ModerateMembers)) {
             return interaction.reply({
@@ -77,11 +127,17 @@ module.exports = {
 
         const userId = interaction.customId.split('_')[2];
         const user = await bot.users.fetch(userId).catch(() => null);
-        const reason = interaction.fields.getTextInputValue('reason');
+        const reason = getSubmittedReason(interaction, t);
 
         if (!user) {
             return interaction.reply({
                 content: `${e.pixel_cross} User not found.`,
+                flags: MessageFlags.Ephemeral
+            });
+        }
+        if (!reason) {
+            return interaction.reply({
+                content: `${e.pixel_cross} Choose a preset or enter a custom reason.`,
                 flags: MessageFlags.Ephemeral
             });
         }
