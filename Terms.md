@@ -1,8 +1,8 @@
-# Terms of Service: Waterfall Bot
+# Terms of Service: Waterfall Discord Bot
 **Last Updated:** January 09, 2026
 
 ## 1. Definitions
-This Terms of Service Agreement (the "Agreement") is entered into between DevSeige Studios ("team", "we", "us", or "our") and any user ("User", "you", or "your") of the WaterfallBot Discord bot (the "Bot", "product").
+This Terms of Service Agreement (the "Agreement") is entered into between DevSeige Studios ("team", "we", "us", or "our") and any user ("User", "you", or "your") of the Waterfall Discord bot (the "Bot", "product").
 
 ## 2. Limitations and Eligility
 By inviting and using the Bot in your Discord server, you agree to be bound by the terms of this Agreement. If you do not agree to the terms of this Agreement, you must immediately discontinue use of the Bot.
