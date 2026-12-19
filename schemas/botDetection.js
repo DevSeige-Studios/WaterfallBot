@@ -13,6 +13,8 @@ globalUserInfractionsSchema.index({ timestamp: 1 }, { expireAfterSeconds: 45 * 2
 const botDetectionSettingsSchema = mongoose.Schema({
     serverID: { type: String, required: true, unique: true, index: true },
     enabled: { type: Boolean, default: false },
+    detectionLevel: { type: String, enum: ['low', 'optimal', 'high', 'aggressive'], default: 'optimal' },
+    detectionLevelStartedAt: { type: Date, default: null },
     allowKick: { type: Boolean, default: false },
     allowTimeout: { type: Boolean, default: true },
     logAlerts: { type: Boolean, default: true },
@@ -76,11 +78,25 @@ const activeUserStatusSchema = mongoose.Schema({
 
 activeUserStatusSchema.index({ serverID: 1, userID: 1 }, { unique: true });
 activeUserStatusSchema.index({ lastMessageAt: 1 }, { expireAfterSeconds: 30 * 24 * 60 * 60 });
+
+const botDetectionMessageHistorySchema = mongoose.Schema({
+    serverID: { type: String, required: true },
+    userID: { type: String, required: true },
+    firstMessageAt: { type: Date, default: Date.now },
+    lastMessageAt: { type: Date, default: Date.now },
+    messageCount: { type: Number, default: 1 },
+    suspectedBot: { type: Boolean, default: false },
+    suspectedReasons: [{ type: String }],
+    lastFlaggedAt: { type: Date, default: null }
+}, { versionKey: false });
+
+botDetectionMessageHistorySchema.index({ serverID: 1, userID: 1 }, { unique: true });
 //
 module.exports = {
     GlobalUserInfractions: mongoose.models.globalUserInfractions || mongoose.model("globalUserInfractions", globalUserInfractionsSchema),
     BotDetectionSettings: mongoose.models.botDetectionSettings || mongoose.model("botDetectionSettings", botDetectionSettingsSchema),
     NewUserTracking: mongoose.models.newUserTracking || mongoose.model("newUserTracking", newUserTrackingSchema),
-    ActiveUserStatus: mongoose.models.activeUserStatus || mongoose.model("activeUserStatus", activeUserStatusSchema)
+    ActiveUserStatus: mongoose.models.activeUserStatus || mongoose.model("activeUserStatus", activeUserStatusSchema),
+    BotDetectionMessageHistory: mongoose.models.botDetectionMessageHistory || mongoose.model("botDetectionMessageHistory", botDetectionMessageHistorySchema)
 };
 // contributors: @relentiousdragon
