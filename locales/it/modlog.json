@@ -7,6 +7,7 @@
     "author": "Autore",
     "case_id": "Case ID",
     "message_id": "ID Messaggio",
+    "message_context": "Message Context",
     "content": "Contenuto",
     "attachments": "Allegati",
     "embeds": "Embeds",
