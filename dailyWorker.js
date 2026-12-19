@@ -57,6 +57,10 @@ module.exports = {
                             .filter(s => s.leaveTime >= yesterday && s.leaveTime <= nextDay)
                             .reduce((sum, s) => sum + s.duration, 0);
 
+                        const dailyNewMembers = (stats.dailyMemberJoins || [])
+                            .filter(s => s.date >= yesterday && s.date <= nextDay)
+                            .reduce((sum, s) => sum + (s.count || 0), 0);
+
                         const guild = bot.guilds.cache.get(guildId);
                         const memberCount = guild ? guild.memberCount : 0;
 
@@ -64,7 +68,8 @@ module.exports = {
                             date: yesterday,
                             messages: dailyMessages,
                             voiceMinutes: Math.floor(dailyVoice / 60),
-                            memberCount: memberCount
+                            memberCount: memberCount,
+                            newMembers: dailyNewMembers
                         };
 
                         await ServerStats.updateOne(
@@ -108,9 +113,12 @@ module.exports = {
                                             const snapshot = dailySnapshots.find(s =>
                                                 moment.utc(s.date).isSame(date, 'day')
                                             );
+                                            const newMembers = snapshot?.newMembers ?? (stats.dailyMemberJoins || [])
+                                                .filter(s => moment.utc(s.date).isSame(date, 'day'))
+                                                .reduce((sum, s) => sum + (s.count || 0), 0);
 
                                             if (snapshot) {
-                                                csvRows.push(`${dateStr},${snapshot.messages},${snapshot.voiceMinutes},${snapshot.memberCount || 0}`);
+                                                csvRows.push(`${dateStr},${snapshot.messages},${snapshot.voiceMinutes},${newMembers}`);
                                             } else {
                                                 const dailyMessages = (stats.messageStats || [])
                                                     .filter(s => s.date >= startOfDay.toDate() && s.date <= endOfDay.toDate())
@@ -120,7 +128,7 @@ module.exports = {
                                                     .filter(s => s.leaveTime >= startOfDay.toDate() && s.leaveTime <= endOfDay.toDate())
                                                     .reduce((sum, s) => sum + s.duration, 0);
 
-                                                csvRows.push(`${dateStr},${dailyMessages},${Math.floor(dailyVoice / 60)},0`);
+                                                csvRows.push(`${dateStr},${dailyMessages},${Math.floor(dailyVoice / 60)},${newMembers}`);
                                             }
                                         }
 
