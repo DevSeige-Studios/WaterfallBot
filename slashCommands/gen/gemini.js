@@ -8,6 +8,12 @@ const e = require("../../data/emoji.js");
 const commandMeta = require("../../util/i18n.js").getCommandMetadata();
 
 const MODEL_CACHE_TTL_MS = 2 * 60 * 60 * 1000;
+const MAX_INLINE_MARKDOWN_IMAGES = 3;
+const MAX_INLINE_MARKDOWN_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_MODEL_SECTIONS = 5;
+const MAX_MODEL_SEPARATORS = 6;
+const MAX_TEXT_DISPLAY_LENGTH = 4000;
+const MAX_MODEL_BODY_TEXT_LENGTH = 6000;
 const lastWorkingModel = {
     text: { name: null, updatedAt: 0 },
     image: { name: null, updatedAt: 0 }
@@ -32,6 +38,183 @@ function recordWorkingModel(type, model) {
 function clearWorkingModel(type, model) {
     if (lastWorkingModel[type]?.name === model) {
         lastWorkingModel[type] = { name: null, updatedAt: 0 };
+    }
+}
+
+function extractInlineMarkdownImages(raw, maxImages) {
+    const images = [];
+    const groups = [];
+    const segments = [];
+    let textLines = [];
+    let activeGroup = [];
+    let skippedCount = 0;
+    let inCodeBlock = false;
+    const markerPattern = /\u0000GEMINI_IMAGE_(\d+)\u0000/g;
+    const imagePattern = /!\[([^\]]*)\]\(((?:<[^>\n]+>|[^)\s]+))(?:\s+["'][^)]*["'])?\)/gi;
+    const flushText = () => {
+        const text = textLines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+        if (text) segments.push({ type: 'text', text });
+        textLines = [];
+    };
+    const flushGroup = () => {
+        if (activeGroup.length > 0) {
+            flushText();
+            groups.push(activeGroup);
+            segments.push({ type: 'images', images: activeGroup.map(index => images[index]) });
+        }
+        activeGroup = [];
+    };
+
+    for (const line of raw.split(/\r?\n/)) {
+        if (/^\s*```/.test(line)) {
+            flushGroup();
+            inCodeBlock = !inCodeBlock;
+            textLines.push(line);
+            continue;
+        }
+        if (inCodeBlock) {
+            textLines.push(line);
+            continue;
+        }
+
+        const markedLine = line.replace(imagePattern, (match, description, rawTarget) => {
+            const target = rawTarget.replace(/^<|>$/g, '');
+            if (images.length >= maxImages) {
+                skippedCount++;
+                return '';
+            }
+            const dataMatch = target.match(/^data:image\/(png|jpe?g|gif|webp);base64,([A-Za-z0-9+/]+={0,2})$/i);
+            let image;
+            if (dataMatch) {
+                const [, extension, base64] = dataMatch;
+                if (base64.length % 4 === 1) {
+                    skippedCount++;
+                    return '';
+                }
+                const buffer = Buffer.from(base64, 'base64');
+                if (buffer.length === 0 || buffer.length > MAX_INLINE_MARKDOWN_IMAGE_BYTES) {
+                    skippedCount++;
+                    return '';
+                }
+                image = {
+                    description: description.slice(0, 1000),
+                    extension: extension.toLowerCase() === 'jpeg' ? 'jpg' : extension.toLowerCase(),
+                    buffer
+                };
+            } else {
+                try {
+                    const imageUrl = new URL(target);
+                    if (!['http:', 'https:'].includes(imageUrl.protocol)) {
+                        skippedCount++;
+                        return '';
+                    }
+                    image = {
+                        description: description.slice(0, 1000),
+                        url: imageUrl.toString(),
+                        buffer: null
+                    };
+                } catch {
+                    skippedCount++;
+                    return '';
+                }
+            }
+            images.push(image);
+            return `\u0000GEMINI_IMAGE_${images.length - 1}\u0000`;
+        });
+        const imageIndexes = [...markedLine.matchAll(markerPattern)].map(match => Number(match[1]));
+        const remainingText = markedLine.replace(markerPattern, '').trim();
+
+        if (imageIndexes.length > 0 && !remainingText) {
+            activeGroup.push(...imageIndexes);
+            continue;
+        }
+
+        flushGroup();
+        if (imageIndexes.length > 0) {
+            if (remainingText) textLines.push(remainingText);
+            flushText();
+            groups.push(imageIndexes);
+            segments.push({ type: 'images', images: imageIndexes.map(index => images[index]) });
+        } else {
+            textLines.push(line);
+        }
+    }
+    flushGroup();
+    flushText();
+
+    return {
+        text: segments.filter(segment => segment.type === 'text').map(segment => segment.text).join('\n\n'),
+        segments,
+        groups: groups.map(group => group.map(index => images[index])),
+        imageCount: images.length,
+        skippedCount
+    };
+}
+
+function extractModelSections(raw) {
+    const segments = [];
+    let textLines = [];
+    const sections = [];
+    let activeSection = null;
+    let inCodeBlock = false;
+    const flushText = () => {
+        const text = textLines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+        if (text) segments.push({ type: 'text', text });
+        textLines = [];
+    };
+
+    for (const line of raw.split(/\r?\n/)) {
+        if (/^\s*```/.test(line)) {
+            inCodeBlock = !inCodeBlock;
+            if (activeSection) activeSection.lines.push(line);
+            else textLines.push(line);
+            continue;
+        }
+
+        if (!inCodeBlock && !activeSection) {
+            const separatorMatch = line.match(/^\[\[SEPARATOR (SMALL|LARGE)\]\]$/);
+            if (separatorMatch) {
+                flushText();
+                segments.push({ type: 'separator', spacing: separatorMatch[1] });
+                continue;
+            }
+            const startMatch = line.match(/^\[\[SECTION (THUMBNAIL|BUTTON) (.+)\]\]$/);
+            if (startMatch) {
+                flushText();
+                activeSection = { accessoryType: startMatch[1], accessoryValue: startMatch[2], header: line, lines: [] };
+                continue;
+            }
+        }
+
+        if (!inCodeBlock && activeSection && line.trim() === '[[END SECTION]]') {
+            const section = {
+                accessoryType: activeSection.accessoryType,
+                accessoryValue: activeSection.accessoryValue,
+                text: activeSection.lines.join('\n').trim()
+            };
+            sections.push(section);
+            segments.push({ type: 'section', section });
+            activeSection = null;
+            continue;
+        }
+
+        if (activeSection) activeSection.lines.push(line);
+        else textLines.push(line);
+    }
+
+    if (activeSection) textLines.push(activeSection.header, ...activeSection.lines);
+    flushText();
+    return { text: segments.filter(segment => segment.type === 'text').map(segment => segment.text).join('\n\n'), sections, segments };
+}
+
+function normalizeImageUrlForComparison(rawUrl) {
+    try {
+        const url = new URL(rawUrl);
+        if (!['http:', 'https:'].includes(url.protocol)) return null;
+        url.hash = '';
+        return url.toString();
+    } catch {
+        return null;
     }
 }
 //
@@ -87,9 +270,9 @@ module.exports = {
         let usageCount = userData.geminiImageUsage.count;
         let refusalBlock = '';
         if (usageCount >= 3) {
-            refusalBlock = '***IMPORTANT: The user has reached their daily image generation limit. You MUST NOT generate or return any inline/base64 image, or any external image pretending to be a generated image, even if the user requests it. You MUST reply with the following message as your answer ONLY IF user asks to CREATE AN IMAGE: "I cannot generate any more images for you today, is there anything else you would like me to do?". Only use the thumbnail image link system for the embed.';
+            refusalBlock = '***IMPORTANT: The user has reached their daily generated-image limit. Do not use image-generation capabilities or return a generated image. If the user asks to CREATE AN IMAGE, reply with this exact message: "I cannot generate any more images for you today, is there anything else you would like me to do?". Relevant Markdown image references using normal HTTP(S) image URLs are informational content, not generated images, and do not count toward this limit. Do not claim a referenced image was generated.';
         } else {
-            refusalBlock = 'If the user prompt specifically requests, describes, or implies an image, you MAY generate and return an inline/base64 image (as base64 or inlineData). Otherwise, DO NOT generate or return any inline/base64 image, and only use the thumbnail image link system for the embed.';
+            refusalBlock = 'Only use image-generation capabilities when the user asks you to create an image. Relevant Markdown image references using normal HTTP(S) image URLs are informational content, not generated images, and never count toward the daily generated-image limit. Do not claim a referenced image was generated.';
         }
 
         const member = interaction.guild?.members.cache.get(interaction.user.id);
@@ -124,12 +307,11 @@ module.exports = {
             }
         }
 
-        const user = `- User ID: ${interaction.user.id}\n
-        - User Permissions: ${userPermsSummary}\n
+        const user = `- User Permissions: ${userPermsSummary}\n
         - Message received at: ${new Date().toISOString()}\n
-        ${emojiList.length > 0 ? `- Server Emojis (random sample): ${emojiList.join(" ")}` : ""}`
+        ${emojiList.length > 0 ? `- Server Emojis (random sample), use wherever: ${emojiList.join(" ")}` : ""}`
 
-        const systemPrompt = `You are a helpful assistant for Discord. Always keep your response under 2000 characters and avoid any explicit, unsafe, or inappropriate content. If the user asks for anything unsafe, politely refuse. You may use Discord markdown (such as # for headings, ## for heading2, ### for heading3, and - for bullet points) to format your response (excluding system responses like embed color/image) as your response will be sent in a Discord channel. Do NOT prepend dashes or other characters to the start of lines unless it is a bullet point. Do NOT break Discord code blocks (\`\`\`...\`\`).
+        const systemPrompt = `You are a helpful assistant for Discord. Keep the normal answer and all section text to 6000 characters maximum total, and keep every individual text block at or below 4000 characters. Avoid any explicit, unsafe, or inappropriate content. If the user asks for anything unsafe, politely refuse. You may use Discord markdown (such as # for headings, ## for heading2, ### for heading3, and - for bullet points) to format your response (excluding system responses like embed color/image) as your response will be sent in a Discord channel. Do NOT prepend dashes or other characters to the start of lines unless it is a bullet point. Do NOT break Discord code blocks (\`\`\`...\`\`).
 
 The user's Discord username is: ${username}.
 The user's Gemini image generation usage for today is: ${usageCount}/3.
@@ -142,6 +324,23 @@ ${user}
 After these lines, output your actual answer as usual. ***If you cannot fulfill the user\'s request, you must STILL output the three lines above, then your refusal message. If you do not, the user will see \'No response\'.***
 
 If the user prompt requests, describes, or implies an image, you MUST generate and return an actual image (as base64 or inlineData, not just a link or description) in your response, using Gemini's image generation capabilities, UNLESS the user's image generation usage for today is 3/3 or higher. If the user is at their image generation limit, DO NOT generate or return any inline/base64 image, or any external image pretending to be a generated image, and only use the thumbnail image link system for the embed. You MUST reply with: "I cannot generate any more images for you today, is there anything else you would like me to do?" if user reached limit
+
+The first line MUST be a direct HTTP(S) image URL for the thumbnail, or 'Default'. Never put Markdown syntax, a data URI, or base64 in the thumbnail line. For ranked lists or answers with several distinct visual items, use 'Default' here; do not put the first item's picture in the floating embed thumbnail.
+For answers, proactively include relevant visuals whenever they would help explain or enrich the response, even if the user did not ask for an image. Aim to include at least one body image for concrete visual subjects, with up to ${MAX_INLINE_MARKDOWN_IMAGES} images total. Put each on its own line in Markdown image syntax using only a normal HTTP(S) image URL: ![short description](https://direct-image-url). Do not use base64 or data URIs in Markdown or thumbnail URLs. These body images are references, not images generated by you, and never count toward the user's image generation limit. Keep them after the thumbnail, color, and optional button lines. Make sure every image is safe and relevant.
+
+You may also use up to ${MAX_MODEL_SECTIONS} sections for other answers when useful. Use exactly this syntax for each section:
+[[SECTION THUMBNAIL https://direct-image-url]]
+Section text goes here.
+[[END SECTION]]
+OR
+[[SECTION BUTTON Button label | https://destination-url]]
+Section text goes here.
+[[END SECTION]]
+Every section MUST have exactly one accessory: either an item-specific direct HTTP(S) thumbnail image URL or a link button with a label and HTTP(S) destination. Never use base64/data URIs for section thumbnails. Each section's text is one Text Display and MUST be no more than 4000 characters. Keep the normal answer plus all section text to 6000 characters maximum total. Keep button labels to 80 characters or fewer. For visual list items, prefer their own relevant thumbnail accessory; use a link button only when there is no suitable image URL. Do not put Markdown image syntax inside section bodies or put section markers inside code blocks. If a valid accessory is unavailable, use normal text instead of a section.
+You may optionally add up to ${MAX_MODEL_SEPARATORS} separators between answer content components. Use exactly [[SEPARATOR SMALL]] for a short divider or [[SEPARATOR LARGE]] for a larger-spaced divider. Never put a separator before the first answer content or after the last answer content, the bot already adds separators at the beginning and end. Do not use more than one separator consecutively or put separator markers inside sections or code blocks.
+these markdown images can  be  anywhere in your message after the thumbnail and color etc declarations just like  a document.
+Note that you can use .gif links too.
+Note that if you use sections, you can still use markdown images before the sections or after the  sections.
 
 ONLY IF USER ASKS ABOUT WATERFALL: (
 Waterfall is made by DevSiege Studios on Github: https://github.com/DevSeige-Studios/WaterfallBot
@@ -200,7 +399,8 @@ ALWAYS INCLUDE AN IMAGE LINK RELATED TO YOUR RESPONSE IN THE FIRST LINE IF YOU H
             lowerPrompt.startsWith("make me an image") ||
             lowerPrompt.startsWith("generate me an image") ||
             lowerPrompt.startsWith("create me an image");
-        let wantsImage = requestedImage;
+        const imageGenerationLimited = requestedImage && usageCount >= 3;
+        let wantsImage = requestedImage && !imageGenerationLimited;
 
         let attachedImagePart = null;
         let attachedImageBuffer = null;
@@ -228,6 +428,7 @@ ALWAYS INCLUDE AN IMAGE LINK RELATED TO YOUR RESPONSE IN THE FIRST LINE IF YOU H
             const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${gemini_key}`;
             const parts = [{ text: fullPrompt }];
             if (attachedImagePart) parts.push(attachedImagePart);
+            logger.debug(`[/GEMINI] Requesting model=${model}, wantsImage=${wantsImage}, modalities=${wantsImage ? "TEXT,IMAGE" : "TEXT"}, inputParts=${parts.length}`);
             try {
                 const response = await axios.post(url, {
                     contents: [{ parts }],
@@ -235,10 +436,39 @@ ALWAYS INCLUDE AN IMAGE LINK RELATED TO YOUR RESPONSE IN THE FIRST LINE IF YOU H
                         responseModalities: wantsImage ? ["TEXT", "IMAGE"] : ["TEXT"]
                     },
                     safetySettings
-                }, { headers: { "Content-Type": "application/json" }, timeout: 25000 });
+                }, { headers: { "Content-Type": "application/json" }, timeout: 120000 });
 
-                return response.data;
+                const responseData = response.data || {};
+                const candidates = Array.isArray(responseData.candidates) ? responseData.candidates : [];
+                const rawModelText = candidates.flatMap(candidate =>
+                    (Array.isArray(candidate?.content?.parts) ? candidate.content.parts : [])
+                        .filter(part => typeof part?.text === 'string')
+                        .map(part => part.text)
+                ).join('\n\n');
+                const safeModelText = rawModelText.replace(
+                    /(data:image\/[a-z0-9.+-]+;base64,)[a-z0-9+/=]+/gi,
+                    '$1[base64 payload omitted]'
+                );
+                const modelTextLimit = 12000;
+                const modelTextPreview = safeModelText.slice(0, modelTextLimit);
+                logger.debug(`[/GEMINI] Raw model text model=${model}, chars=${rawModelText.length}, truncated=${safeModelText.length > modelTextLimit}, text=${JSON.stringify(modelTextPreview)}`);
+                const candidateSummary = candidates.map((candidate, candidateIndex) => ({
+                    candidateIndex,
+                    finishReason: candidate?.finishReason || null,
+                    parts: (Array.isArray(candidate?.content?.parts) ? candidate.content.parts : []).map((part, partIndex) => ({
+                        partIndex,
+                        keys: Object.keys(part || {}),
+                        textLength: typeof part?.text === 'string' ? part.text.length : 0,
+                        inlineDataMimeType: part?.inlineData?.mimeType || null,
+                        inlineDataBase64Chars: typeof part?.inlineData?.data === 'string' ? part.inlineData.data.length : 0,
+                        inline_dataMimeType: part?.inline_data?.mime_type || null,
+                        inline_dataBase64Chars: typeof part?.inline_data?.data === 'string' ? part.inline_data.data.length : 0
+                    }))
+                }));
+                logger.debug(`[/GEMINI] Response model=${model}, keys=${Object.keys(responseData)}, promptBlockReason=${responseData.promptFeedback?.blockReason || 'none'}, candidates=${JSON.stringify(candidateSummary)}`);
+                return responseData;
             } catch (err) {
+                logger.debug(`[/GEMINI] Request failed for model=${model}, status=${err.response?.status || 'none'}, code=${err.code || 'none'}, message=${err.response?.data?.error?.message?.slice(0, 300) || 'none'}`);
                 if (err.response) {
                     const status = err.response.status;
                     const msg = JSON.stringify(err.response.data || {});
@@ -352,6 +582,8 @@ ALWAYS INCLUDE AN IMAGE LINK RELATED TO YOUR RESPONSE IN THE FIRST LINE IF YOU H
 
 
             let { text, imageData } = parseGeminiResponse(response);
+            if (usageCount >= 3) imageData = null;
+            logger.debug(`[/GEMINI] Extraction result model=${usedModel || 'none'}, wantsImage=${wantsImage}, imageFound=${Boolean(imageData)}, imageBase64Chars=${imageData?.length || 0}, textChars=${text.length}`);
             /*
                   let text = response.data?.candidates?.[0]?.content?.parts?.[0]?.text || 'No response.';
                   let imageData = null;
@@ -460,6 +692,9 @@ ALWAYS INCLUDE AN IMAGE LINK RELATED TO YOUR RESPONSE IN THE FIRST LINE IF YOU H
             }
             let accentColor = parseInt(safeColor.replace('#', ''), 16);
             let answer = restLines.join('\n').trim();
+            if (imageGenerationLimited) {
+                answer = "I cannot generate any more images for you today, is there anything else you would like me to do?";
+            }
             if ((!answer || answer.toLowerCase() === 'no response.') && imageData) {
                 answer = t('commands:gemini.generated_image');
             } else if (!answer) {
@@ -468,7 +703,156 @@ ALWAYS INCLUDE AN IMAGE LINK RELATED TO YOUR RESPONSE IN THE FIRST LINE IF YOU H
             if (requestedImage && !imageData) {
                 answer += `\n\n-# Image generation is unavailable at the moment.`;
             }
-            if (answer.length > 4000) answer = answer.slice(0, 3997) + '...';
+            const extractedSections = extractModelSections(answer);
+            const renderSegments = [];
+            const displayedImageUrls = new Set();
+            let remainingTextBudget = MAX_MODEL_BODY_TEXT_LENGTH;
+            let remainingMarkdownImages = MAX_INLINE_MARKDOWN_IMAGES;
+            let markdownImageCount = 0;
+            let skippedMarkdownImageCount = 0;
+            let invalidInlineImageUrlCount = 0;
+            let renderedSectionCount = 0;
+            let renderedSeparatorCount = 0;
+
+            const appendTextSegment = rawText => {
+                let content = rawText.trim();
+                if (!content || remainingTextBudget <= 0) return;
+                const lengthLimit = Math.min(MAX_TEXT_DISPLAY_LENGTH, remainingTextBudget);
+                if (content.length > lengthLimit) {
+                    content = lengthLimit > 3 ? `${content.slice(0, lengthLimit - 3)}...` : content.slice(0, lengthLimit);
+                }
+                renderSegments.push({ type: 'text', content });
+                remainingTextBudget -= content.length;
+            };
+
+            const appendImageGroup = async images => {
+                const validImages = [];
+                for (const image of images) {
+                    if (image.url && !(await isValidImageUrl(image.url))) {
+                        invalidInlineImageUrlCount++;
+                        continue;
+                    }
+                    validImages.push(image);
+                    if (image.url) {
+                        const normalizedUrl = normalizeImageUrlForComparison(image.url);
+                        if (normalizedUrl) displayedImageUrls.add(normalizedUrl);
+                    }
+                }
+                if (validImages.length > 0) renderSegments.push({ type: 'images', images: validImages });
+            };
+
+            const appendMarkdownText = async rawText => {
+                const parsed = extractInlineMarkdownImages(rawText, remainingMarkdownImages);
+                remainingMarkdownImages = Math.max(0, remainingMarkdownImages - parsed.imageCount);
+                markdownImageCount += parsed.imageCount;
+                skippedMarkdownImageCount += parsed.skippedCount;
+                for (const segment of parsed.segments) {
+                    if (segment.type === 'text') appendTextSegment(segment.text);
+                    else await appendImageGroup(segment.images);
+                }
+            };
+
+            const createSectionBuilder = async section => {
+                const sectionBuilder = new SectionBuilder();
+                if (section.accessoryType === 'THUMBNAIL') {
+                    let thumbnailUrl;
+                    try {
+                        thumbnailUrl = new URL(section.accessoryValue);
+                    } catch {
+                        return null;
+                    }
+                    if (!['http:', 'https:'].includes(thumbnailUrl.protocol) || !(await isValidImageUrl(thumbnailUrl.toString()))) return null;
+                    sectionBuilder.setThumbnailAccessory(new ThumbnailBuilder().setURL(thumbnailUrl.toString()));
+                    return { builder: sectionBuilder, thumbnailUrl: thumbnailUrl.toString() };
+                }
+
+                const buttonMatch = section.accessoryValue.match(/^(.{1,80})\s+\|\s+(https?:\/\/\S+)$/);
+                if (!buttonMatch || buttonMatch[2].length > 512) return null;
+                const buttonLabel = buttonMatch[1].trim();
+                let buttonUrl;
+                try {
+                    buttonUrl = new URL(buttonMatch[2]);
+                } catch {
+                    return null;
+                }
+                if (!buttonLabel || !['http:', 'https:'].includes(buttonUrl.protocol)) return null;
+                sectionBuilder.setButtonAccessory(
+                    new ButtonBuilder()
+                        .setStyle(ButtonStyle.Link)
+                        .setLabel(buttonLabel)
+                        .setURL(buttonUrl.toString())
+                );
+                return { builder: sectionBuilder, thumbnailUrl: null };
+            };
+
+            for (const segment of extractedSections.segments) {
+                if (segment.type === 'separator') {
+                    const previousSegment = renderSegments.at(-1);
+                    if (previousSegment && previousSegment.type !== 'separator' && renderedSeparatorCount < MAX_MODEL_SEPARATORS) {
+                        renderSegments.push(segment);
+                        renderedSeparatorCount++;
+                    }
+                    continue;
+                }
+                if (segment.type === 'text') {
+                    await appendMarkdownText(segment.text);
+                    continue;
+                }
+
+                const section = segment.section;
+                if (renderedSectionCount >= MAX_MODEL_SECTIONS) {
+                    await appendMarkdownText(section.text);
+                    continue;
+                }
+                const validSection = await createSectionBuilder(section);
+                if (!validSection) {
+                    await appendMarkdownText(section.text);
+                    continue;
+                }
+
+                const parsedSectionText = extractInlineMarkdownImages(section.text, remainingMarkdownImages);
+                remainingMarkdownImages = Math.max(0, remainingMarkdownImages - parsedSectionText.imageCount);
+                markdownImageCount += parsedSectionText.imageCount;
+                skippedMarkdownImageCount += parsedSectionText.skippedCount;
+                let sectionText = parsedSectionText.text;
+                const sectionLengthLimit = Math.min(MAX_TEXT_DISPLAY_LENGTH, remainingTextBudget);
+                if (!sectionText.trim() || sectionLengthLimit <= 0) {
+                    await appendMarkdownText(section.text);
+                    continue;
+                }
+                if (sectionText.length > sectionLengthLimit) {
+                    sectionText = sectionLengthLimit > 3
+                        ? `${sectionText.slice(0, sectionLengthLimit - 3)}...`
+                        : sectionText.slice(0, sectionLengthLimit);
+                }
+                validSection.builder.addTextDisplayComponents(new TextDisplayBuilder().setContent(sectionText));
+                renderSegments.push({ type: 'section', builder: validSection.builder });
+                remainingTextBudget -= sectionText.length;
+                renderedSectionCount++;
+                if (validSection.thumbnailUrl) {
+                    const normalizedUrl = normalizeImageUrlForComparison(validSection.thumbnailUrl);
+                    if (normalizedUrl) displayedImageUrls.add(normalizedUrl);
+                }
+                for (const sectionBodySegment of parsedSectionText.segments) {
+                    if (sectionBodySegment.type === 'images') await appendImageGroup(sectionBodySegment.images);
+                }
+            }
+
+            while (renderSegments.at(-1)?.type === 'separator') {
+                renderSegments.pop();
+                renderedSeparatorCount--;
+            }
+            if (renderSegments.length === 0) appendTextSegment(imageData ? t('commands:gemini.generated_image') : t('commands:gemini.no_response'));
+            logger.debug(`[/GEMINI] Markdown images extracted=${markdownImageCount}, invalidUrlsOmitted=${invalidInlineImageUrlCount}, skipped=${skippedMarkdownImageCount}, remainingDailyQuota=${Math.max(0, 3 - usageCount)}`);
+            const normalizedThumbnailUrl = normalizeImageUrlForComparison(safeThumb);
+            const duplicateThumbnail = normalizedThumbnailUrl && displayedImageUrls.has(normalizedThumbnailUrl);
+            const numberedListItemCount = (answer.match(/^\s*(?:#{1,6}\s*)?\d+[.)]\s+/gm) || []).length;
+            const usesMultiItemLayout = renderedSectionCount > 1 || numberedListItemCount >= 3;
+            if (safeThumb !== defaultThumb && (duplicateThumbnail || usesMultiItemLayout)) {
+                logger.debug(`[/GEMINI] Replacing embed thumbnail with default, duplicate=${Boolean(duplicateThumbnail)}, multiItemLayout=${usesMultiItemLayout}, numberedItems=${numberedListItemCount}`);
+                safeThumb = defaultThumb;
+            }
+            logger.debug(`[/GEMINI] Model sections parsed=${extractedSections.sections.length}, rendered=${renderedSectionCount}, remainingTextBudget=${remainingTextBudget}`);
             let filteredPrompt = await filterQuery(prompt);
             if (filteredPrompt.length > 80) filteredPrompt = filteredPrompt.slice(0, 77) + '...';
             const resultContainer = new ContainerBuilder()
@@ -482,15 +866,42 @@ ALWAYS INCLUDE AN IMAGE LINK RELATED TO YOUR RESPONSE IN THE FIRST LINE IF YOU H
                 )
                 .addSeparatorComponents(
                     new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small).setDivider(true)
-                )
-                .addTextDisplayComponents(
-                    new TextDisplayBuilder().setContent(answer)
                 );
             let files = [];
             const galleryItems = [];
             if (attachedImagePart && attachedImageBuffer) {
                 files.push({ attachment: attachedImageBuffer, name: attachedImageFilename });
                 galleryItems.push(new MediaGalleryItemBuilder().setURL(`attachment://${attachedImageFilename}`));
+            }
+            let inlineImageFileCount = 0;
+            let markdownGalleryCount = 0;
+            for (const segment of renderSegments) {
+                if (segment.type === 'text') {
+                    resultContainer.addTextDisplayComponents(new TextDisplayBuilder().setContent(segment.content));
+                } else if (segment.type === 'section') {
+                    resultContainer.addSectionComponents(segment.builder);
+                } else if (segment.type === 'separator') {
+                    resultContainer.addSeparatorComponents(
+                        new SeparatorBuilder()
+                            .setDivider(true)
+                            .setSpacing(segment.spacing === 'LARGE' ? SeparatorSpacingSize.Large : SeparatorSpacingSize.Small)
+                    );
+                } else if (segment.type === 'images') {
+                    const markdownGalleryItems = segment.images.map(image => {
+                        const item = new MediaGalleryItemBuilder().setDescription(image.description);
+                        if (image.buffer) {
+                            inlineImageFileCount++;
+                            const filename = `gemini-inline-${inlineImageFileCount}.${image.extension}`;
+                            files.push({ attachment: image.buffer, name: filename });
+                            item.setURL(`attachment://${filename}`);
+                        } else {
+                            item.setURL(image.url);
+                        }
+                        return item;
+                    });
+                    resultContainer.addMediaGalleryComponents(new MediaGalleryBuilder().addItems(...markdownGalleryItems));
+                    markdownGalleryCount++;
+                }
             }
             if (imageData) {
                 const buffer = Buffer.from(imageData, 'base64');
@@ -500,6 +911,7 @@ ALWAYS INCLUDE AN IMAGE LINK RELATED TO YOUR RESPONSE IN THE FIRST LINE IF YOU H
             if (galleryItems.length > 0) {
                 resultContainer.addMediaGalleryComponents(new MediaGalleryBuilder().addItems(...galleryItems));
             }
+            logger.debug(`[/GEMINI] Reply media model=${usedModel || 'none'}, files=${JSON.stringify(files.map(file => ({ name: file.name, bytes: file.attachment.length })))}, galleries=${Number(galleryItems.length > 0) + markdownGalleryCount}`);
             const showModelInFooter = (settings.devs || []).includes(interaction.user.id) || process.env.CANARY === 'true';
             const modelTag = (showModelInFooter && usedModel) ? ` (${usedModel})` : '';
             const replyFlags = isEphemeral ? (MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral) : MessageFlags.IsComponentsV2;
@@ -514,7 +926,9 @@ ALWAYS INCLUDE AN IMAGE LINK RELATED TO YOUR RESPONSE IN THE FIRST LINE IF YOU H
                 const actionRow = new ActionRowBuilder().addComponents(...buttons);
                 resultContainer.addActionRowComponents(actionRow);
             }
+            logger.debug(`[/GEMINI] Sending reply model=${usedModel || 'none'}, generatedImage=${Boolean(imageData)}, markdownImages=${markdownImageCount}, separators=${renderedSeparatorCount}, files=${files.length}, galleries=${Number(galleryItems.length > 0) + markdownGalleryCount}, components=${resultContainer.components.length}`);
             await interaction.editReply({ components: [resultContainer], files, flags: replyFlags });
+            logger.debug(`[/GEMINI] Reply sent model=${usedModel || 'none'}, generatedImage=${Boolean(imageData)}, markdownImages=${markdownImageCount}, files=${files.length}`);
             if (imageData) {
                 await User.updateOne(
                     { userID: interaction.user.id },
@@ -522,6 +936,7 @@ ALWAYS INCLUDE AN IMAGE LINK RELATED TO YOUR RESPONSE IN THE FIRST LINE IF YOU H
                 );
             }
         } catch (err) {
+            logger.debug(`[/GEMINI] Command/reply failed, name=${err.name || 'Error'}, code=${err.code || 'none'}, status=${err.status || err.response?.status || 'none'}, message=${err.message?.slice(0, 300) || 'none'}`);
             let msg = `${e.pixel_cross} ${t('commands:gemini.error_generic')}`;
             const dev = settings.devs || [];
             if (dev.includes(interaction.user.id)) {
