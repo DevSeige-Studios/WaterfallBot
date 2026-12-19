@@ -12,10 +12,16 @@ module.exports = {
     async execute(bot, member) {
         try {
             const usedInvite = await inviteTracker.findUsedInvite(member.guild);
+            const serverData = await Server.findOne({ serverID: member.guild.id });
 
-            if (usedInvite && usedInvite.inviterId) {
-                const serverData = await Server.findOne({ serverID: member.guild.id });
-                if (serverData?.serverStats?.enabled) {
+            if (serverData?.serverStats?.enabled) {
+                try {
+                    await ServerStats.trackMemberJoin(member.guild.id, member.joinedAt || new Date());
+                } catch (err) {
+                    logger.debug(`[GuildMemberAdd] Member stats tracking error: ${err.message}`);
+                }
+
+                if (usedInvite && usedInvite.inviterId) {
                     try {
                         await ServerStats.trackInviteUse(
                             member.guild.id,
@@ -47,6 +53,10 @@ module.exports = {
 
 async function handleBotDetection(bot, member) {
     try {
+        if (botDetection.isExemptFromDetection(member)) {
+            logger.debug(`[BotDetection] Skipping moderator ${member.user.id} in ${member.guild.id}`);
+            return;
+        }
         const detectionSettings = await botDetection.getSettings(member.guild.id);
         if (!detectionSettings?.enabled) return;
 
